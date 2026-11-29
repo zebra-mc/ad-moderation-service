@@ -1,10 +1,12 @@
-from unittest.mock import Mock
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 from repositories.moderation import ModerationRepository
 from schemas.advertisement import Advertisement
-from services.moderation import ModerationService
+from services import moderation
+from services.moderation import ItemNotFoundError, ModerationService
 
 
 def make_ad(is_verified_seller: bool, images_qty: int) -> Advertisement:
@@ -45,3 +47,50 @@ def test_predict_raises_when_repository_fails():
 
     with pytest.raises(RuntimeError, match="storage is unavailable"):
         service.predict(make_ad(is_verified_seller=False, images_qty=0))
+
+
+@pytest.fixture
+def connection_mock(monkeypatch):
+    conn = AsyncMock()
+
+    @asynccontextmanager
+    async def fake_connection():
+        yield conn
+
+    monkeypatch.setattr(moderation, "get_connection", fake_connection)
+    return conn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "is_verified_seller, images_qty, expected",
+    [(False, 0, True), (True, 0, False)],
+)
+async def test_simple_predict_reads_once(
+    connection_mock, valid_ad, is_verified_seller, images_qty, expected,
+):
+    valid_ad["is_verified_seller"] = is_verified_seller
+    valid_ad["images_qty"] = images_qty
+    connection_mock.fetchrow.return_value = valid_ad
+    service = ModerationService(ModerationRepository())
+
+    result = await service.simple_predict(valid_ad["item_id"])
+
+    assert result is expected
+    connection_mock.fetchrow.assert_awaited_once()
+    query, item_id = connection_mock.fetchrow.await_args.args
+    assert "JOIN users" in query
+    assert "WHERE i.id = $1" in query
+    assert item_id == valid_ad["item_id"]
+    assert len(connection_mock.mock_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_simple_predict_raises_when_item_missing(connection_mock):
+    connection_mock.fetchrow.return_value = None
+    service = ModerationService(ModerationRepository())
+
+    with pytest.raises(ItemNotFoundError):
+        await service.simple_predict(1)
+
+    connection_mock.fetchrow.assert_awaited_once()

@@ -7,6 +7,8 @@ HTTP API на FastAPI, которое по данным объявления о�
 - Python 3.12+
 - FastAPI
 - Pydantic
+- PostgreSQL 16
+- asyncpg
 - pytest
 
 ## Установка
@@ -19,6 +21,21 @@ python -m pip install -r requirements.txt
 
 Команда активации приведена для PowerShell. На Linux и macOS: `source .venv/bin/activate`.
 
+## База данных
+
+Для запуска нужен Docker с Docker Compose. Из корня проекта:
+
+```
+docker compose up -d --wait
+pgmigrate -d db -t latest migrate
+```
+
+Если установленная версия Compose не поддерживает `--wait`, выполните `docker compose up -d` и дождитесь статуса `healthy` в `docker compose ps` перед запуском миграции.
+
+PostgreSQL доступен на `localhost:5435`, база `hw`, пользователь и пароль `postgres`. Это настройки для локальной разработки. При необходимости адрес подключения приложения можно изменить через переменную окружения `DATABASE_URL`, а подключение для миграций в `db/migrations.yml`.
+
+В БД две таблицы: `users` и `items`. Один пользователь может иметь несколько объявлений. Поле `items.seller_id` ссылается на `users.id`. При удалении пользователя удаляются и его объявления. Идентификаторы генерируются БД.
+
 ## Запуск
 
 ```
@@ -29,13 +46,21 @@ fastapi dev
 
 ## Тесты
 
+Для полного прогона сначала запустите PostgreSQL и примените миграции.
+
 ```
 python -m pytest
 ```
 
+Интеграционные тесты создают свои записи с автоматически сгенерированными ID и удаляют их после каждого теста. Проверить код без запущенной БД можно командой:
+
+```
+python -m pytest -m "not integration"
+```
+
 ## Логика предсказания
 
-`POST /predict` возвращает одно булево значение:
+`POST /predict` и `GET /simple_predict` возвращают одно булево значение:
 
 - `true` - нарушение найдено;
 - `false` - нарушения нет.
@@ -46,9 +71,11 @@ python -m pytest
 2. Объявление неподтвержденного продавца без нарушений, если в нем есть хотя бы одно изображение.
 3. Объявление неподтвержденного продавца без изображений считается нарушением.
 
-Все поля обязательные, типы проверяются строго: например, строка `"1"` не принимается вместо числа, а `1` или `"true"` вместо булева значения. Дополнительно `seller_id` и `item_id` должны быть больше 0, `name` не может быть пустым, `images_qty` не может быть отрицательным.
+Для `POST /predict` все поля обязательные, типы проверяются строго: например, строка `"1"` не принимается вместо числа, а `1` или `"true"` вместо булева значения. Дополнительно `seller_id` и `item_id` должны быть больше 0, `name` не может быть пустым, `images_qty` не может быть отрицательным.
 
-## Пример запроса
+Для `GET /simple_predict` нужен только положительный целочисленный query-параметр `item_id` в диапазоне BIGINT. Остальные данные получаем одним запросом с JOIN и передаем тому же методу предсказания. Поле `violations_qty` хранится в БД, но не используется в текущих правилах модерации.
+
+## Пример запроса /predict
 
 ```json
 {
@@ -68,20 +95,59 @@ python -m pytest
 true
 ```
 
+## Пример запроса /simple_predict
+
+Добавим пользователя и объявление через psql:
+
+```
+docker compose exec postgres psql -U postgres -d hw
+```
+
+```sql
+WITH seller AS (
+    INSERT INTO users (first_name, last_name, is_verified)
+    VALUES ('Ivan', 'Ivanov', FALSE)
+    RETURNING id
+)
+INSERT INTO items (seller_id, name, description, category, images_qty)
+SELECT id, 'Bike', 'Mountain bike', 3, 0 FROM seller
+RETURNING id;
+```
+
+Выйдем из psql командой `\q`. Подставим полученный ID вместо `1` в запросе (при первом заполнении пустой базы он обычно равен 1):
+
+```
+GET /simple_predict?item_id=1
+```
+
+Ответ `200 OK`:
+
+```json
+true
+```
+
 ## Коды ответа
 
 - `200` - предсказание выполнено, в теле `true` или `false`;
-- `400` - некорректные входные данные, в теле `detail` со списком ошибок;
+- `400` - некорректные входные данные, в теле `detail` со списком ошибок (без исходных входных данных);
+- `404` - объявление не найдено (`/simple_predict`), в теле `{"detail": "Item not found"}`;
 - `500` - внутренняя ошибка сервера, в теле `{"detail": "Internal Server Error"}`.
 
 ## Структура
 
 ```
 main.py                     приложение, роутер, обработчики ошибок
-routers/moderation.py       обработчик POST /predict
-services/moderation.py      правила модерации
+docker-compose.yml          PostgreSQL
+db/                         конфигурация и SQL-миграции
+database.py                 подключение к БД
+routers/moderation.py       обработчики /predict и /simple_predict
+services/moderation.py      правила модерации и предсказание по ID
 repositories/moderation.py  параметры правил (хранятся в памяти)
+repositories/users.py       создание пользователей
+repositories/items.py       создание объявлений и получение данных для предсказания
 schemas/advertisement.py    Pydantic-модель объявления
 tests/                      тесты
 hw2/                        ДЗ 2: asyncio и потоки, тесты запускаются из папки каждой задачи
 ```
+
+Для остановки PostgreSQL: `docker compose down`. Данные сохраняются в томе `pg_data`.

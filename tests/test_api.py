@@ -1,7 +1,5 @@
 import pytest
 
-from routers import moderation as moderation_router
-
 REQUIRED_FIELDS = [
     "seller_id",
     "is_verified_seller",
@@ -122,11 +120,8 @@ def test_predict_invalid_json(client):
     assert response.status_code == 400
 
 
-def test_predict_service_error(client, valid_ad, monkeypatch):
-    def broken_predict(ad):
-        raise RuntimeError("secret internal details")
-
-    monkeypatch.setattr(moderation_router.service, "predict", broken_predict)
+def test_predict_service_error(client, valid_ad, mock_moderation_service):
+    mock_moderation_service.predict.side_effect = RuntimeError("secret internal details")
 
     response = client.post("/predict", json=valid_ad)
 
@@ -142,3 +137,15 @@ def test_predict_openapi_status_codes(client):
 
     responses = response.json()["paths"]["/predict"]["post"]["responses"]
     assert set(responses) == {"200", "400", "500"}
+
+
+
+def test_predict_validation_error_does_not_expose_input(client, valid_ad):
+    valid_ad["description"] = "private description"
+    del valid_ad["seller_id"]
+
+    response = client.post("/predict", json=valid_ad)
+
+    assert response.status_code == 400
+    assert "private description" not in response.text
+    assert set(response.json()["detail"][0]) == {"loc", "msg", "type"}
