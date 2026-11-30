@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from schemas.advertisement import Advertisement
+from domain import PredictionData
 
 if TYPE_CHECKING:
     from asyncpg import Connection
@@ -33,7 +33,7 @@ class ItemRepository:
             images_qty,
         )
 
-    async def get_for_prediction(self, item_id: int) -> Advertisement | None:
+    async def get_for_prediction(self, item_id: int) -> PredictionData | None:
         row = await self.conn.fetchrow(
             """
             SELECT i.seller_id, u.is_verified AS is_verified_seller,
@@ -47,4 +47,4 @@ class ItemRepository:
         if row is None:
             return None
 
-        return Advertisement(**dict(row))
+        return PredictionData(**dict(row))

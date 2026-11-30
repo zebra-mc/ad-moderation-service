@@ -1,7 +1,15 @@
-from database import get_connection
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import AbstractAsyncContextManager
+from typing import TYPE_CHECKING
+
+from domain import PredictionData
 from repositories.items import ItemRepository
 from repositories.moderation import ModerationRepository
-from schemas.advertisement import Advertisement
+
+if TYPE_CHECKING:
+    from asyncpg import Connection
 
 
 class ItemNotFoundError(Exception):
@@ -9,10 +17,15 @@ class ItemNotFoundError(Exception):
 
 
 class ModerationService:
-    def __init__(self, repository: ModerationRepository):
+    def __init__(
+        self,
+        repository: ModerationRepository,
+        connection_factory: Callable[[], AbstractAsyncContextManager[Connection]],
+    ):
         self.repository = repository
+        self._connection_factory = connection_factory
 
-    def predict(self, ad: Advertisement) -> bool:
+    def predict(self, ad: PredictionData) -> bool:
         if ad.is_verified_seller:
             return False
 
@@ -20,7 +33,7 @@ class ModerationService:
         return ad.images_qty < min_images
 
     async def simple_predict(self, item_id: int) -> bool:
-        async with get_connection() as conn:
+        async with self._connection_factory() as conn:
             ad = await ItemRepository(conn).get_for_prediction(item_id)
 
         if ad is None:

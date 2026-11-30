@@ -71,3 +71,20 @@ def test_simple_predict_openapi(client):
     assert param["required"] is True
     assert param["schema"]["type"] == "integer"
     assert operation["responses"]["200"]["content"]["application/json"]["schema"]["type"] == "boolean"
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        [("item_id", "1"), ("item_id", "2")],
+        [("item_id", "abc"), ("item_id", "1")],
+        [("item_id", "1"), ("item_id", "abc")],
+        [("item_id", "1"), ("item_id", "1")],
+    ],
+)
+def test_simple_predict_rejects_duplicate_item_id(client, params, mock_moderation_service):
+    response = client.get("/simple_predict", params=params)
+
+    assert response.status_code == 400
+    assert response.json()["detail"][0]["loc"] == ["query", "item_id"]
+    mock_moderation_service.simple_predict.assert_not_awaited()

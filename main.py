@@ -1,19 +1,20 @@
 import logging
+import os
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 
+from database import DEFAULT_DATABASE_URL, Database
+from repositories.moderation import ModerationRepository
 from routers.moderation import router as moderation_router
+from services.moderation import ModerationService
 
 logger = logging.getLogger(__name__)
 
-app = FastAPI(title="Ad moderation service")
-app.include_router(moderation_router)
 
-
-@app.exception_handler(RequestValidationError)
 async def validation_exception_handler(request: Request, exc: RequestValidationError):
     errors = [
         {key: error[key] for key in ("type", "loc", "msg")}
@@ -25,7 +26,6 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     )
 
 
-@app.exception_handler(Exception)
 async def unhandled_exception_handler(request: Request, exc: Exception):
     logger.exception("Unhandled error while processing %s", request.url.path)
     return JSONResponse(
@@ -34,20 +34,42 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 
 
-@app.get("/")
-async def root():
-    return {"message": "Hello World"}
+def create_app(database_url: str | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        dsn = database_url if database_url is not None else os.getenv(
+            "DATABASE_URL", DEFAULT_DATABASE_URL,
+        )
+        database = Database(dsn)
+        app.state.database = database
+        app.state.moderation_service = ModerationService(
+            ModerationRepository(), database.get_connection,
+        )
+        try:
+            yield
+        finally:
+            await database.close()
+
+    app = FastAPI(title="Ad moderation service", lifespan=lifespan)
+    app.include_router(moderation_router)
+    app.add_exception_handler(RequestValidationError, validation_exception_handler)
+    app.add_exception_handler(Exception, unhandled_exception_handler)
+
+    @app.get("/")
+    async def root():
+        return {"message": "Hello World"}
+
+    # FastAPI documents 422 by default, but validation errors return 400.
+    default_openapi = app.openapi
+
+    def custom_openapi():
+        schema = default_openapi()
+        for path, method in (("/predict", "post"), ("/simple_predict", "get")):
+            schema["paths"][path][method]["responses"].pop("422", None)
+        return schema
+
+    app.openapi = custom_openapi
+    return app
 
 
-# FastAPI documents 422 by default, but validation errors return 400.
-_default_openapi = app.openapi
-
-
-def custom_openapi():
-    schema = _default_openapi()
-    for path, method in (("/predict", "post"), ("/simple_predict", "get")):
-        schema["paths"][path][method]["responses"].pop("422", None)
-    return schema
-
-
-app.openapi = custom_openapi
+app = create_app()

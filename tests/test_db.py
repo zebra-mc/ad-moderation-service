@@ -1,19 +1,35 @@
+import os
+
 import pytest
 import pytest_asyncio
 from httpx import ASGITransport, AsyncClient
 
-from database import get_connection
-from main import app
+from domain import PredictionData
+from main import create_app
 from repositories.items import ItemRepository
 from repositories.users import UserRepository
-from schemas.advertisement import Advertisement
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
 
+DEFAULT_TEST_DATABASE_URL = "postgresql://postgres:postgres@localhost:5436/hw_test"
+
+
 @pytest_asyncio.fixture
-async def db_connection():
-    async with get_connection() as conn:
+async def integration_app():
+    test_app = create_app(os.getenv("TEST_DATABASE_URL", DEFAULT_TEST_DATABASE_URL))
+    # HTTPX ASGITransport не запускает lifespan автоматически.
+    async with test_app.router.lifespan_context(test_app):
+        # Проверяем реальную БД до любых тестовых записей и удалений.
+        async with test_app.state.database.get_connection() as conn:
+            if await conn.fetchval("SELECT current_database()") != "hw_test":
+                pytest.fail("Integration tests must use the hw_test database")
+        yield test_app
+
+
+@pytest_asyncio.fixture
+async def db_connection(integration_app):
+    async with integration_app.state.database.get_connection() as conn:
         yield conn
 
 
@@ -55,8 +71,8 @@ def create_ad(db_connection, create_user, valid_ad):
 
 
 @pytest_asyncio.fixture
-async def async_client():
-    transport = ASGITransport(app=app, raise_app_exceptions=False)
+async def async_client(integration_app):
+    transport = ASGITransport(app=integration_app, raise_app_exceptions=False)
     async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         yield client
 
@@ -97,7 +113,7 @@ async def test_create_item(db_connection, create_ad):
         "category": ad["category"],
         "images_qty": ad["images_qty"],
     }
-    assert await repository.get_for_prediction(ad["item_id"]) == Advertisement(**ad)
+    assert await repository.get_for_prediction(ad["item_id"]) == PredictionData(**ad)
 
     second_id = await repository.create(ad["seller_id"], "Стол", "", 1, 1)
     assert second_id != ad["item_id"]
@@ -175,3 +191,21 @@ async def test_simple_predict_uses_current_seller_data(async_client, db_connecti
     response = await async_client.get("/simple_predict", params=params)
     assert response.status_code == 200
     assert response.json() is False
+
+
+async def test_delete_user_cascades_items(db_connection, create_ad):
+    ad = await create_ad()
+    repository = ItemRepository(db_connection)
+    second_id = await repository.create(ad["seller_id"], "Стол", "", 1, 1)
+    unrelated_ad = await create_ad()
+
+    await db_connection.execute("DELETE FROM users WHERE id = $1", ad["seller_id"])
+
+    assert await repository.get_for_prediction(ad["item_id"]) is None
+    assert await repository.get_for_prediction(second_id) is None
+    assert await repository.get_for_prediction(unrelated_ad["item_id"]) == PredictionData(
+        **unrelated_ad,
+    )
+    assert await db_connection.fetchval(
+        "SELECT count(*) FROM items WHERE seller_id = $1", ad["seller_id"],
+    ) == 0

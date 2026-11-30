@@ -4,13 +4,12 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from repositories.moderation import ModerationRepository
-from schemas.advertisement import Advertisement
-from services import moderation
+from domain import PredictionData
 from services.moderation import ItemNotFoundError, ModerationService
 
 
-def make_ad(is_verified_seller: bool, images_qty: int) -> Advertisement:
-    return Advertisement(
+def make_ad(is_verified_seller: bool, images_qty: int) -> PredictionData:
+    return PredictionData(
         seller_id=1,
         is_verified_seller=is_verified_seller,
         item_id=100,
@@ -33,7 +32,7 @@ def make_ad(is_verified_seller: bool, images_qty: int) -> Advertisement:
     ],
 )
 def test_predict(is_verified_seller, images_qty, expected):
-    service = ModerationService(ModerationRepository())
+    service = ModerationService(ModerationRepository(), Mock())
 
     result = service.predict(make_ad(is_verified_seller, images_qty))
 
@@ -43,22 +42,21 @@ def test_predict(is_verified_seller, images_qty, expected):
 def test_predict_raises_when_repository_fails():
     repository = Mock()
     repository.get_min_images_for_unverified_seller.side_effect = RuntimeError("storage is unavailable")
-    service = ModerationService(repository)
+    service = ModerationService(repository, Mock())
 
     with pytest.raises(RuntimeError, match="storage is unavailable"):
         service.predict(make_ad(is_verified_seller=False, images_qty=0))
 
 
 @pytest.fixture
-def connection_mock(monkeypatch):
+def connection_mock():
     conn = AsyncMock()
 
     @asynccontextmanager
     async def fake_connection():
         yield conn
 
-    monkeypatch.setattr(moderation, "get_connection", fake_connection)
-    return conn
+    return conn, Mock(side_effect=fake_connection)
 
 
 @pytest.mark.asyncio
@@ -71,26 +69,30 @@ async def test_simple_predict_reads_once(
 ):
     valid_ad["is_verified_seller"] = is_verified_seller
     valid_ad["images_qty"] = images_qty
-    connection_mock.fetchrow.return_value = valid_ad
-    service = ModerationService(ModerationRepository())
+    conn, connection_factory = connection_mock
+    conn.fetchrow.return_value = valid_ad
+    service = ModerationService(ModerationRepository(), connection_factory)
 
     result = await service.simple_predict(valid_ad["item_id"])
 
     assert result is expected
-    connection_mock.fetchrow.assert_awaited_once()
-    query, item_id = connection_mock.fetchrow.await_args.args
+    connection_factory.assert_called_once_with()
+    conn.fetchrow.assert_awaited_once()
+    query, item_id = conn.fetchrow.await_args.args
     assert "JOIN users" in query
     assert "WHERE i.id = $1" in query
     assert item_id == valid_ad["item_id"]
-    assert len(connection_mock.mock_calls) == 1
+    assert len(conn.mock_calls) == 1
 
 
 @pytest.mark.asyncio
 async def test_simple_predict_raises_when_item_missing(connection_mock):
-    connection_mock.fetchrow.return_value = None
-    service = ModerationService(ModerationRepository())
+    conn, connection_factory = connection_mock
+    conn.fetchrow.return_value = None
+    service = ModerationService(ModerationRepository(), connection_factory)
 
     with pytest.raises(ItemNotFoundError):
         await service.simple_predict(1)
 
-    connection_mock.fetchrow.assert_awaited_once()
+    connection_factory.assert_called_once_with()
+    conn.fetchrow.assert_awaited_once()

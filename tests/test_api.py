@@ -1,5 +1,7 @@
 import pytest
 
+from domain import PredictionData
+
 REQUIRED_FIELDS = [
     "seller_id",
     "is_verified_seller",
@@ -149,3 +151,13 @@ def test_predict_validation_error_does_not_expose_input(client, valid_ad):
     assert response.status_code == 400
     assert "private description" not in response.text
     assert set(response.json()["detail"][0]) == {"loc", "msg", "type"}
+
+
+def test_predict_passes_domain_data(client, valid_ad, mock_moderation_service):
+    mock_moderation_service.predict.return_value = False
+
+    response = client.post("/predict", json=valid_ad)
+
+    assert response.status_code == 200
+    assert response.json() is False
+    mock_moderation_service.predict.assert_called_once_with(PredictionData(**valid_ad))

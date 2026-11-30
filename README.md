@@ -19,14 +19,14 @@ python -m venv .venv
 python -m pip install -r requirements.txt
 ```
 
-Команда активации приведена для PowerShell. На Linux и macOS: `source .venv/bin/activate`.
+Команда активации приведена для PowerShell. В CMD: `.venv\Scripts\activate.bat`. На Linux и macOS: `source .venv/bin/activate`.
 
 ## База данных
 
 Для запуска нужен Docker с Docker Compose. Из корня проекта:
 
 ```
-docker compose up -d --wait
+docker compose up -d --wait postgres
 pgmigrate -d db -t latest migrate
 ```
 
@@ -46,11 +46,16 @@ fastapi dev
 
 ## Тесты
 
-Для полного прогона сначала запустите PostgreSQL и примените миграции.
+Интеграционные тесты используют отдельный контейнер `postgres-test`, базу `hw_test`, порт `5436` и том `pg_test_data`. Рабочая БД `hw` не используется. Из корня проекта с активированным виртуальным окружением:
 
 ```
-python -m pytest
+docker compose --profile test up -d --wait postgres-test
+pgmigrate -d db -c "dbname=hw_test user=postgres host=localhost port=5436 password=postgres" -t latest migrate
+python -m pytest -q
+python -m pytest -q
 ```
+
+Если Compose не поддерживает `--wait`, используйте `docker compose --profile test up -d postgres-test` и дождитесь `healthy` (`docker compose --profile test ps`). Для тестов применяется та же SQL-миграция, что и для рабочей БД; изменяется только строка подключения. При необходимости тестовый DSN можно задать переменной `TEST_DATABASE_URL`; тесты прервутся до записи данных, если имя подключенной БД не `hw_test`. Переменная `DATABASE_URL` на выбор тестовой БД не влияет.
 
 Интеграционные тесты создают свои записи с автоматически сгенерированными ID и удаляют их после каждого теста. Проверить код без запущенной БД можно командой:
 
@@ -73,7 +78,9 @@ python -m pytest -m "not integration"
 
 Для `POST /predict` все поля обязательные, типы проверяются строго: например, строка `"1"` не принимается вместо числа, а `1` или `"true"` вместо булева значения. Дополнительно `seller_id` и `item_id` должны быть больше 0, `name` не может быть пустым, `images_qty` не может быть отрицательным.
 
-Для `GET /simple_predict` нужен только положительный целочисленный query-параметр `item_id` в диапазоне BIGINT. Остальные данные получаем одним запросом с JOIN и передаем тому же методу предсказания. Поле `violations_qty` хранится в БД, но не используется в текущих правилах модерации.
+Для `GET /simple_predict` нужен ровно один положительный целочисленный query-параметр `item_id` в диапазоне BIGINT. Повторение `item_id` приводит к ответу `400`, даже если оба значения одинаковы. Остальные данные получаем одним запросом с JOIN и передаем тому же методу предсказания. Поле `violations_qty` хранится в БД, но не используется в текущих правилах модерации.
+
+Пул `asyncpg` создается при первом обращении к БД, переиспользуется в течение жизни приложения и закрывается при его остановке через lifespan. `/predict` не требует подключения к PostgreSQL. SQL-запрос для предсказания по-прежнему один (`SELECT ... JOIN`). Pydantic проверяет входной HTTP-запрос, а сервис и репозиторий работают с внутренней моделью `PredictionData`.
 
 ## Пример запроса /predict
 
@@ -139,7 +146,8 @@ true
 main.py                     приложение, роутер, обработчики ошибок
 docker-compose.yml          PostgreSQL
 db/                         конфигурация и SQL-миграции
-database.py                 подключение к БД
+database.py                 пул соединений с БД
+domain.py                   внутренняя модель PredictionData
 routers/moderation.py       обработчики /predict и /simple_predict
 services/moderation.py      правила модерации и предсказание по ID
 repositories/moderation.py  параметры правил (хранятся в памяти)
@@ -150,4 +158,4 @@ tests/                      тесты
 hw2/                        ДЗ 2: asyncio и потоки, тесты запускаются из папки каждой задачи
 ```
 
-Для остановки PostgreSQL: `docker compose down`. Данные сохраняются в томе `pg_data`.
+Для остановки обоих контейнеров: `docker compose --profile test down`. Данные сохраняются в томах `pg_data` и `pg_test_data`. Не добавляйте `-v`, если хотите сохранить данные.
