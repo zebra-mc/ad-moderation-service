@@ -1,0 +1,58 @@
+import asyncio
+import logging
+import os
+
+from database import DEFAULT_DATABASE_URL, Database
+
+logger = logging.getLogger(__name__)
+CLEANUP_LOCK_ID = 412004
+
+
+async def cleanup(database: Database) -> tuple[int, int] | None:
+    async with database.get_connection() as conn:
+        locked = await conn.fetchval(
+            "SELECT pg_try_advisory_lock($1::bigint)", CLEANUP_LOCK_ID,
+        )
+        if not locked:
+            logger.info("Cleanup already running")
+            return None
+
+        try:
+            async with conn.transaction():
+                outbox = await conn.execute(
+                    """
+                    DELETE FROM outbox
+                    WHERE published_at < now() - interval '24 hours'
+                    """,
+                )
+                events = await conn.execute(
+                    """
+                    DELETE FROM processed_events
+                    WHERE processed_at < now() - interval '7 days'
+                    """,
+                )
+            return int(outbox.split()[-1]), int(events.split()[-1])
+        finally:
+            # Session lock нужно освободить на том же соединении.
+            await conn.fetchval(
+                "SELECT pg_advisory_unlock($1::bigint)", CLEANUP_LOCK_ID,
+            )
+
+
+async def main() -> int:
+    database = Database(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
+    try:
+        deleted = await cleanup(database)
+        if deleted is not None:
+            logger.info("Deleted outbox: %s, processed events: %s", *deleted)
+        return 0
+    except Exception:
+        logger.exception("Cleanup failed")
+        return 1
+    finally:
+        await database.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    raise SystemExit(asyncio.run(main()))

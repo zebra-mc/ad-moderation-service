@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import random
+import signal
 from datetime import datetime, timezone
 from uuid import UUID
 
@@ -23,6 +24,7 @@ BACKOFF_BASE_S = 0.5
 BACKOFF_CAP_S = 10.0
 BACKOFF_JITTER_S = 0.5
 RECONNECT_INTERVAL = 5
+POLL_TIMEOUT_MS = 1000
 
 
 class TemporaryModerationError(Exception):
@@ -206,27 +208,62 @@ async def consume_message(database: Database, service: ModerationService, produc
     await consumer.commit({TopicPartition(msg.topic, msg.partition): msg.offset + 1})
 
 
-async def main() -> None:
+async def consume_until_stopped(database, service, producer, consumer, stop: asyncio.Event) -> None:
+    while not stop.is_set():
+        batches = await consumer.getmany(timeout_ms=POLL_TIMEOUT_MS, max_records=1)
+        # Даем event loop обработать сигнал, даже если сообщение уже было в буфере.
+        await asyncio.sleep(0)
+        for messages in batches.values():
+            for msg in messages:
+                if stop.is_set():
+                    return
+                await consume_message(database, service, producer, consumer, msg)
+
+
+async def run_worker(database, service, stop: asyncio.Event) -> int:
+    while not stop.is_set():
+        try:
+            async with get_producer() as producer, get_consumer() as consumer:
+                logger.info("Moderation worker started")
+                await consume_until_stopped(database, service, producer, consumer, stop)
+        except Exception:
+            if stop.is_set():
+                logger.exception("Could not finish shutdown")
+                return 1
+            # Пересоздаем consumer: неуспешный offset будет прочитан повторно.
+            logger.exception("Worker error, reconnecting")
+            try:
+                await asyncio.wait_for(stop.wait(), timeout=RECONNECT_INTERVAL)
+            except TimeoutError:
+                pass
+    logger.info("Moderation worker stopped")
+    return 0
+
+
+async def main() -> int:
+    stop = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
+    def request_shutdown(signum, frame):
+        loop.call_soon_threadsafe(stop.set)
+
+    # signal.signal работает и на Windows при запуске в главном потоке.
+    previous_handlers = {
+        sig: signal.signal(sig, request_shutdown)
+        for sig in (signal.SIGINT, signal.SIGTERM)
+    }
     database = Database(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
     service = ModerationService(ModerationRepository(), database.get_connection)
     try:
-        while True:
-            try:
-                async with get_producer() as producer, get_consumer() as consumer:
-                    logger.info("Moderation worker started")
-                    async for msg in consumer:
-                        await consume_message(database, service, producer, consumer, msg)
-            except Exception:
-                # Пересоздаем consumer: неуспешный offset будет прочитан повторно.
-                logger.exception("Worker error, reconnecting")
-                await asyncio.sleep(RECONNECT_INTERVAL)
+        return await run_worker(database, service, stop)
     finally:
-        await database.close()
+        try:
+            await database.close()
+        finally:
+            for sig, handler in previous_handlers.items():
+                signal.signal(sig, handler)
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    try:
-        asyncio.run(main())
-    except KeyboardInterrupt:
-        pass
+    raise SystemExit(asyncio.run(main()))
