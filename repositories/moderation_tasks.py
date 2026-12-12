@@ -3,13 +3,16 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from storages.predictions import PredictionCache
+
 if TYPE_CHECKING:
     from asyncpg import Connection
 
 
 class ModerationTaskRepository:
-    def __init__(self, conn: Connection):
+    def __init__(self, conn: Connection, cache: PredictionCache | None = None):
         self.conn = conn
+        self.cache = cache
 
     async def create(self, item_id: int):
         return await self.conn.fetchrow(
@@ -21,12 +24,12 @@ class ModerationTaskRepository:
             item_id,
         )
 
-    async def get(self, task_id: int):
+    async def get(self, task_id: int, *, for_share: bool = False):
         return await self.conn.fetchrow(
             """
             SELECT id AS task_id, status, is_violation, error_message
             FROM moderation_results WHERE id = $1
-            """,
+            """ + (" FOR SHARE" if for_share else ""),
             task_id,
         )
 
@@ -56,6 +59,8 @@ class ModerationTaskRepository:
             """,
             task_id, is_violation,
         )
+        if self.cache is not None:
+            await self.cache.delete(f"task:{task_id}")
 
     async def fail(self, task_id: int, error_message: str) -> None:
         await self.conn.execute(
@@ -67,3 +72,11 @@ class ModerationTaskRepository:
             """,
             task_id, error_message,
         )
+        if self.cache is not None:
+            await self.cache.delete(f"task:{task_id}")
+
+    async def delete_for_item(self, item_id: int) -> list[int]:
+        rows = await self.conn.fetch(
+            "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id", item_id,
+        )
+        return [row["id"] for row in rows]

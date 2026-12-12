@@ -16,7 +16,8 @@ from repositories.moderation import ModerationRepository
 from repositories.moderation_tasks import ModerationTaskRepository
 from schemas.moderation import ModerationEvent
 from services.moderation import ItemNotFoundError, ModerationService
-from settings import MODERATION_DLQ_TOPIC
+from settings import MODERATION_DLQ_TOPIC, REDIS_URL
+from storages.predictions import CacheUnavailableError, PredictionCache
 
 logger = logging.getLogger(__name__)
 MAX_ATTEMPTS = 3
@@ -82,7 +83,7 @@ async def handle_event(database: Database, service: ModerationService, event: Mo
     try:
         async with database.get_connection() as conn:
             async with conn.transaction():
-                tasks = ModerationTaskRepository(conn)
+                tasks = ModerationTaskRepository(conn, service.cache)
                 if not await tasks.register_event(event.event_id):
                     logger.info("Skipping duplicate event %s", event.event_id)
                     return False
@@ -100,7 +101,7 @@ async def handle_event(database: Database, service: ModerationService, event: Mo
                 await tasks.complete(event.task_id, result)
         logger.info("Task %s completed", event.task_id)
         return True
-    except (TemporaryModerationError, PermanentModerationError):
+    except (TemporaryModerationError, PermanentModerationError, CacheUnavailableError):
         raise
     except ItemNotFoundError:
         raise PermanentModerationError("Item not found") from None
@@ -155,7 +156,7 @@ def get_message_ids(original) -> tuple[UUID | None, int | None]:
     return event_id, task_id
 
 
-async def finish_failed(database: Database, producer, msg, original, error) -> None:
+async def finish_failed(database: Database, producer, msg, original, error, *, cache=None) -> None:
     event_id, task_id = get_message_ids(original)
     if event_id is None and task_id is None:
         await send_to_dlq(producer, msg, original, error, error.attempts)
@@ -163,7 +164,7 @@ async def finish_failed(database: Database, producer, msg, original, error) -> N
 
     async with database.get_connection() as conn:
         async with conn.transaction():
-            tasks = ModerationTaskRepository(conn)
+            tasks = ModerationTaskRepository(conn, cache)
             if event_id is not None:
                 if not await tasks.register_event(event_id):
                     logger.info("Skipping duplicate event %s", event_id)
@@ -191,7 +192,10 @@ async def process_message(database: Database, service: ModerationService, produc
         # Если БД лежит, дожидаемся возможности записать failed, не коммитя offset.
         while True:
             try:
-                await finish_failed(database, producer, msg, original, error)
+                await finish_failed(
+                    database, producer, msg, original, error,
+                    cache=service.cache if service is not None else None,
+                )
                 break
             except Exception as finish_error:
                 if not is_temporary_error(finish_error):
@@ -253,12 +257,16 @@ async def main() -> int:
         for sig in (signal.SIGINT, signal.SIGTERM)
     }
     database = Database(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
-    service = ModerationService(ModerationRepository(), database.get_connection)
+    cache = PredictionCache(os.getenv("REDIS_URL", REDIS_URL))
+    service = ModerationService(ModerationRepository(), database.get_connection, cache)
     try:
         return await run_worker(database, service, stop)
     finally:
         try:
-            await database.close()
+            try:
+                await cache.close()
+            finally:
+                await database.close()
         finally:
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)

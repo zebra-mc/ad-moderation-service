@@ -1,5 +1,6 @@
 import os
 from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -9,8 +10,9 @@ from httpx import ASGITransport, AsyncClient
 from main import app, create_app
 from repositories.items import ItemRepository
 from repositories.users import UserRepository
-from services import audit
 from routers.moderation import get_moderation_service
+from services import audit, moderation
+from storages.predictions import PredictionCache
 
 
 @pytest.fixture
@@ -36,6 +38,8 @@ def valid_ad():
 def mock_moderation_service():
     service = Mock()
     service.simple_predict = AsyncMock()
+    service.predict_with_delay = AsyncMock(return_value=False)
+    service.close = AsyncMock()
     app.dependency_overrides[get_moderation_service] = lambda: service
     try:
         yield service
@@ -50,12 +54,45 @@ def audit_file(tmp_path, monkeypatch):
     return path
 
 
+@pytest.fixture(autouse=True)
+def no_model_delay(monkeypatch):
+    delay = AsyncMock()
+    monkeypatch.setattr(moderation, "model_sleep", delay)
+    return delay
+
+
+@pytest.fixture
+def mock_cache():
+    cache = AsyncMock(spec=PredictionCache)
+    cache.get.return_value = None
+    return cache
+
+
 DEFAULT_TEST_DATABASE_URL = "postgresql://postgres:postgres@localhost:5436/hw_test"
 
 
 @pytest_asyncio.fixture
-async def integration_app():
-    test_app = create_app(os.getenv("TEST_DATABASE_URL", DEFAULT_TEST_DATABASE_URL))
+async def redis_cache():
+    from redis.asyncio import Redis
+
+    url = os.getenv("TEST_REDIS_URL", "redis://127.0.0.1:6380/0")
+    client = Redis.from_url(url, decode_responses=True, socket_connect_timeout=2, socket_timeout=2)
+    cache = PredictionCache(prefix=f"moderation:test:{uuid4()}", client=client)
+    try:
+        await client.ping()
+        try:
+            yield cache
+        finally:
+            # Не используем FLUSHDB: удаляем только ключи этого теста.
+            async for key in client.scan_iter(match=cache.key("*")):
+                await client.delete(key)
+    finally:
+        await cache.close()
+
+
+@pytest_asyncio.fixture
+async def integration_app(redis_cache):
+    test_app = create_app(os.getenv("TEST_DATABASE_URL", DEFAULT_TEST_DATABASE_URL), cache=redis_cache)
     # HTTPX ASGITransport не запускает lifespan автоматически.
     async with test_app.router.lifespan_context(test_app):
         # Проверяем реальную БД до любых тестовых записей и удалений.

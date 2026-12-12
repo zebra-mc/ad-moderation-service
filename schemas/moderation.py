@@ -27,3 +27,8 @@ class ModerationEvent(BaseModel):
     task_id: JsonId
     item_id: JsonId
     created_at: AwareDatetime
+
+
+class CloseResponse(BaseModel):
+    item_id: int
+    is_closed: bool = True

@@ -93,11 +93,17 @@ async def test_pool_can_retry_after_failed_initial_connection(fake_pool):
         await db.close()
 
 
-def test_app_lifespan_reuses_and_closes_pool(fake_pool, valid_ad, monkeypatch):
+def test_app_lifespan_reuses_and_closes_pool(fake_pool, valid_ad, monkeypatch, mock_cache):
     # Явный DSN приложения должен иметь приоритет над DATABASE_URL.
     monkeypatch.setenv("DATABASE_URL", "postgresql://postgres:postgres@localhost:5435/hw")
-    app = create_app(TEST_DSN)
+    app = create_app(TEST_DSN, cache=mock_cache)
     fake_pool.conn.fetchrow.return_value = valid_ad
+
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    fake_pool.conn.transaction = Mock(side_effect=transaction)
 
     with TestClient(app) as client:
         fake_pool.create.assert_not_awaited()

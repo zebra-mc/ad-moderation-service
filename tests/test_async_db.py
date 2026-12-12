@@ -208,12 +208,15 @@ async def assert_processed(db_connection, task):
     ) is not None
 
 
-async def test_worker_deduplicates(db_connection, async_client, task, worker_dependencies, monkeypatch):
+async def test_worker_deduplicates(db_connection, async_client, task, worker_dependencies, monkeypatch, redis_cache):
     deps = worker_dependencies
     predict = Mock(wraps=deps.service.predict)
     monkeypatch.setattr(deps.service, "predict", predict)
+    assert (await get_result(async_client, task.id))["status"] == "pending"
+    assert (await redis_cache.get(f"task:{task.id}"))["status"] == "pending"
 
     await consume(deps, task)
+    assert await redis_cache.get(f"task:{task.id}") is None
     await consume(deps, task)
 
     predict.assert_called_once()
@@ -259,13 +262,15 @@ async def assert_failed(deps, async_client, db_connection, task, error_type, err
     await assert_processed(db_connection, task)
 
 
-async def test_worker_deleted_item(db_connection, async_client, task, worker_dependencies, monkeypatch):
+async def test_worker_deleted_item(db_connection, async_client, task, worker_dependencies, monkeypatch, redis_cache):
     deps = worker_dependencies
     await db_connection.execute("DELETE FROM items WHERE id = $1", task.item_id)
     predict = AsyncMock(wraps=deps.service.predict_item)
     monkeypatch.setattr(deps.service, "predict_item", predict)
+    assert (await get_result(async_client, task.id))["status"] == "pending"
 
     await consume(deps, task)
+    assert await redis_cache.get(f"task:{task.id}") is None
     await consume(deps, task)
 
     predict.assert_awaited_once()
@@ -356,3 +361,25 @@ async def test_monitor_metrics(isolated_database, db_connection):
     assert result["outbox_unpublished_count"] == 1
     assert 180 <= result["oldest_outbox_age_seconds"] < 300
     assert result["alert"] is True
+
+
+async def test_worker_does_not_commit_if_cache_invalidation_fails(
+    db_connection, async_client, task, worker_dependencies, redis_cache, monkeypatch,
+):
+    from storages.predictions import CacheUnavailableError
+
+    deps = worker_dependencies
+    assert (await get_result(async_client, task.id))["status"] == "pending"
+    with monkeypatch.context() as patch:
+        patch.setattr(redis_cache, "delete", AsyncMock(side_effect=CacheUnavailableError("redis offline")))
+        with pytest.raises(CacheUnavailableError):
+            await consume(deps, task)
+    deps.consumer.commit.assert_not_awaited()
+    deps.producer.send_and_wait.assert_not_awaited()
+    assert await db_connection.fetchval("SELECT status FROM moderation_results WHERE id = $1", task.id) == "pending"
+    assert await db_connection.fetchval(
+        "SELECT count(*) FROM processed_events WHERE event_id = $1", task.row["event_id"],
+    ) == 0
+    await consume(deps, task)
+    assert_commit(deps, task)
+    assert (await get_result(async_client, task.id))["status"] == "completed"

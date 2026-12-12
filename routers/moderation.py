@@ -6,7 +6,7 @@ from pydantic import BeforeValidator
 
 from domain import PredictionData
 from schemas.advertisement import Advertisement
-from schemas.moderation import AsyncPredictRequest, AsyncPredictResponse, ModerationResult
+from schemas.moderation import AsyncPredictRequest, AsyncPredictResponse, CloseResponse, ModerationResult
 from services.audit import write_prediction
 from services.moderation import ItemNotFoundError, ModerationService, TaskNotFoundError
 
@@ -50,12 +50,12 @@ def validate_task_id(value: str | int) -> str | int:
         500: {"description": "Внутренняя ошибка сервера"},
     },
 )
-def predict(
+async def predict(
     ad: Advertisement,
     background_tasks: BackgroundTasks,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
-    result = service.predict(PredictionData(**ad.model_dump()))
+    result = await service.predict_with_delay(PredictionData(**ad.model_dump()))
     background_tasks.add_task(write_prediction, ad.item_id, result, "/predict")
     return result
 
@@ -120,3 +120,23 @@ async def moderation_result(
     except TaskNotFoundError:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Task not found") from None
     return ModerationResult(**task)
+
+
+@router.post(
+    "/close",
+    dependencies=[Depends(validate_single_item_id)],
+    responses={
+        400: {"description": "Некорректный идентификатор объявления"},
+        404: {"description": "Объявление не найдено"},
+        500: {"description": "Внутренняя ошибка сервера"},
+    },
+)
+async def close(
+    item_id: Annotated[int, Query(gt=0, le=2**63 - 1), BeforeValidator(validate_item_id)],
+    service: Annotated[ModerationService, Depends(get_moderation_service)],
+) -> CloseResponse:
+    try:
+        await service.close(item_id)
+    except ItemNotFoundError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Item not found") from None
+    return CloseResponse(item_id=item_id)

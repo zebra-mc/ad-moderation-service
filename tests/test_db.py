@@ -2,6 +2,7 @@ import pytest
 
 from domain import PredictionData
 from repositories.items import ItemRepository
+from repositories.users import UserRepository
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -34,6 +35,7 @@ async def test_create_item(db_connection, create_ad):
         "description": ad["description"],
         "category": ad["category"],
         "images_qty": ad["images_qty"],
+        "is_closed": False,
     }
     assert await repository.get_for_prediction(ad["item_id"]) == PredictionData(**ad)
 
@@ -100,7 +102,7 @@ async def test_simple_predict_missing_item(async_client, db_connection, missing_
     assert response.json() == {"detail": "Item not found"}
 
 
-async def test_simple_predict_uses_current_seller_data(async_client, db_connection, create_ad):
+async def test_simple_predict_uses_current_seller_data(async_client, db_connection, create_ad, redis_cache):
     ad = await create_ad(is_verified_seller=False, images_qty=0)
     params = {"item_id": ad["item_id"]}
 
@@ -108,7 +110,9 @@ async def test_simple_predict_uses_current_seller_data(async_client, db_connecti
     assert response.status_code == 200
     assert response.json() is True
 
-    await db_connection.execute("UPDATE users SET is_verified = TRUE WHERE id = $1", ad["seller_id"])
+    assert await redis_cache.get(f"item:{ad['item_id']}") is True
+    assert await UserRepository(db_connection).set_verified(ad["seller_id"], True, redis_cache)
+    assert await redis_cache.get(f"item:{ad['item_id']}") is None
 
     response = await async_client.get("/simple_predict", params=params)
     assert response.status_code == 200

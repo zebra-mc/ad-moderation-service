@@ -123,7 +123,7 @@ def test_predict_invalid_json(client):
 
 
 def test_predict_service_error(client, valid_ad, mock_moderation_service):
-    mock_moderation_service.predict.side_effect = RuntimeError("secret internal details")
+    mock_moderation_service.predict_with_delay.side_effect = RuntimeError("secret internal details")
 
     response = client.post("/predict", json=valid_ad)
 
@@ -154,10 +154,10 @@ def test_predict_validation_error_does_not_expose_input(client, valid_ad):
 
 
 def test_predict_passes_domain_data(client, valid_ad, mock_moderation_service):
-    mock_moderation_service.predict.return_value = False
+    mock_moderation_service.predict_with_delay.return_value = False
 
     response = client.post("/predict", json=valid_ad)
 
     assert response.status_code == 200
     assert response.json() is False
-    mock_moderation_service.predict.assert_called_once_with(PredictionData(**valid_ad))
+    mock_moderation_service.predict_with_delay.assert_awaited_once_with(PredictionData(**valid_ad))

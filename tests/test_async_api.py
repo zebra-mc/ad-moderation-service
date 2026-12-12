@@ -34,7 +34,7 @@ def test_async_predict_accepted(client, mock_tasks, item_id):
     assert response.status_code == 202
     assert response.json() == {"task_id": 7, "status": "pending"}
     mock_tasks.async_predict.assert_awaited_once_with(item_id)
-    mock_tasks.predict.assert_not_called()
+    mock_tasks.predict_with_delay.assert_not_awaited()
 
 
 def test_async_predict_not_found(client, mock_tasks):
@@ -87,7 +87,7 @@ def test_async_openapi(client):
 
 def test_prediction_audit(client, valid_ad, mock_moderation_service, audit_file):
     mock_moderation_service.simple_predict.return_value = True
-    mock_moderation_service.predict.return_value = False
+    mock_moderation_service.predict_with_delay.return_value = False
     item_id = valid_ad["item_id"]
 
     assert client.get("/simple_predict", params={"item_id": item_id}).json() is True

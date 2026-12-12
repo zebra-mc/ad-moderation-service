@@ -213,6 +213,7 @@ async def test_worker_saves_prediction(fake_database, event):
     service.predict_item.assert_awaited_once_with(conn, event.item_id)
     assert "status = 'completed'" in conn.execute.await_args.args[0]
     assert conn.execute.await_args.args[1:] == (event.task_id, False)
+    service.cache.delete.assert_awaited_once_with(f"task:{event.task_id}")
 
 
 @pytest.mark.asyncio

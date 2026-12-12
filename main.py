@@ -11,6 +11,8 @@ from database import DEFAULT_DATABASE_URL, Database
 from repositories.moderation import ModerationRepository
 from routers.moderation import router as moderation_router
 from services.moderation import ModerationService
+from settings import REDIS_URL
+from storages.predictions import PredictionCache
 
 logger = logging.getLogger(__name__)
 
@@ -34,21 +36,31 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
     )
 
 
-def create_app(database_url: str | None = None) -> FastAPI:
+def create_app(
+    database_url: str | None = None, *, cache: PredictionCache | None = None,
+) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         dsn = database_url if database_url is not None else os.getenv(
             "DATABASE_URL", DEFAULT_DATABASE_URL,
         )
         database = Database(dsn)
+        prediction_cache = cache if cache is not None else PredictionCache(
+            os.getenv("REDIS_URL", REDIS_URL),
+        )
         app.state.database = database
+        app.state.prediction_cache = prediction_cache
         app.state.moderation_service = ModerationService(
-            ModerationRepository(), database.get_connection,
+            ModerationRepository(), database.get_connection, prediction_cache,
         )
         try:
             yield
         finally:
-            await database.close()
+            try:
+                if cache is None:
+                    await prediction_cache.close()
+            finally:
+                await database.close()
 
     app = FastAPI(title="Ad moderation service", lifespan=lifespan)
     app.include_router(moderation_router)
@@ -69,6 +81,7 @@ def create_app(database_url: str | None = None) -> FastAPI:
             ("/simple_predict", "get"),
             ("/async_predict", "post"),
             ("/moderation_result/{task_id}", "get"),
+            ("/close", "post"),
         ):
             schema["paths"][path][method]["responses"].pop("422", None)
         return schema

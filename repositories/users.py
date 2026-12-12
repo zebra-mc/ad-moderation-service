@@ -2,6 +2,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from storages.predictions import PredictionCache
+
 if TYPE_CHECKING:
     from asyncpg import Connection
 
@@ -28,3 +30,17 @@ class UserRepository:
             is_verified,
             violations_qty,
         )
+
+    async def set_verified(self, user_id: int, is_verified: bool, cache: PredictionCache) -> bool:
+        async with self.conn.transaction():
+            exists = await self.conn.fetchval(
+                "SELECT id FROM users WHERE id = $1 FOR UPDATE", user_id,
+            )
+            if exists is None:
+                return False
+            await self.conn.execute(
+                "UPDATE users SET is_verified = $2 WHERE id = $1", user_id, is_verified,
+            )
+            items = await self.conn.fetch("SELECT id FROM items WHERE seller_id = $1", user_id)
+            await cache.delete(*(f"item:{row['id']}" for row in items))
+            return True

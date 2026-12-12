@@ -33,18 +33,29 @@ class ItemRepository:
             images_qty,
         )
 
-    async def get_for_prediction(self, item_id: int) -> PredictionData | None:
+    async def get_for_prediction(
+        self, item_id: int, *, for_share: bool = False,
+    ) -> PredictionData | None:
         row = await self.conn.fetchrow(
             """
             SELECT i.seller_id, u.is_verified AS is_verified_seller,
                    i.id AS item_id, i.name, i.description, i.category, i.images_qty
             FROM items AS i
             JOIN users AS u ON u.id = i.seller_id
-            WHERE i.id = $1
-            """,
+            WHERE i.id = $1 AND NOT i.is_closed
+            """ + (" FOR SHARE OF i, u" if for_share else ""),
             item_id,
         )
         if row is None:
             return None
 
         return PredictionData(**dict(row))
+
+    async def close(self, item_id: int) -> bool:
+        exists = await self.conn.fetchval(
+            "SELECT id FROM items WHERE id = $1 FOR UPDATE", item_id,
+        )
+        if exists is None:
+            return False
+        await self.conn.execute("UPDATE items SET is_closed = TRUE WHERE id = $1", item_id)
+        return True
