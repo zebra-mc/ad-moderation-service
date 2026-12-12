@@ -1,12 +1,14 @@
 import re
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Path, Query, Request, status
 from pydantic import BeforeValidator
 
 from domain import PredictionData
 from schemas.advertisement import Advertisement
-from services.moderation import ItemNotFoundError, ModerationService
+from schemas.moderation import AsyncPredictRequest, AsyncPredictResponse, ModerationResult
+from services.audit import write_prediction
+from services.moderation import ItemNotFoundError, ModerationService, TaskNotFoundError
 
 router = APIRouter()
 
@@ -33,6 +35,13 @@ def validate_item_id(value: str | int) -> str | int:
     return value
 
 
+def validate_task_id(value: str | int) -> str | int:
+    try:
+        return validate_item_id(value)
+    except ValueError:
+        raise ValueError("task_id must be an integer") from None
+
+
 @router.post(
     "/predict",
     responses={
@@ -43,9 +52,12 @@ def validate_item_id(value: str | int) -> str | int:
 )
 def predict(
     ad: Advertisement,
+    background_tasks: BackgroundTasks,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
-    return service.predict(PredictionData(**ad.model_dump()))
+    result = service.predict(PredictionData(**ad.model_dump()))
+    background_tasks.add_task(write_prediction, ad.item_id, result, "/predict")
+    return result
 
 
 @router.get(
@@ -60,9 +72,51 @@ def predict(
 )
 async def simple_predict(
     item_id: Annotated[int, Query(gt=0, le=2**63 - 1), BeforeValidator(validate_item_id)],
+    background_tasks: BackgroundTasks,
     service: Annotated[ModerationService, Depends(get_moderation_service)],
 ) -> bool:
     try:
-        return await service.simple_predict(item_id)
+        result = await service.simple_predict(item_id)
     except ItemNotFoundError:
         raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Item not found") from None
+    background_tasks.add_task(write_prediction, item_id, result, "/simple_predict")
+    return result
+
+
+@router.post(
+    "/async_predict",
+    status_code=status.HTTP_202_ACCEPTED,
+    responses={
+        400: {"description": "Некорректный идентификатор объявления"},
+        404: {"description": "Объявление не найдено"},
+        500: {"description": "Внутренняя ошибка сервера"},
+    },
+)
+async def async_predict(
+    data: AsyncPredictRequest,
+    service: Annotated[ModerationService, Depends(get_moderation_service)],
+) -> AsyncPredictResponse:
+    try:
+        task_id = await service.async_predict(data.item_id)
+    except ItemNotFoundError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Item not found") from None
+    return AsyncPredictResponse(task_id=task_id)
+
+
+@router.get(
+    "/moderation_result/{task_id}",
+    responses={
+        400: {"description": "Некорректный идентификатор задачи"},
+        404: {"description": "Задача не найдена"},
+        500: {"description": "Внутренняя ошибка сервера"},
+    },
+)
+async def moderation_result(
+    task_id: Annotated[int, Path(gt=0, le=2**63 - 1), BeforeValidator(validate_task_id)],
+    service: Annotated[ModerationService, Depends(get_moderation_service)],
+) -> ModerationResult:
+    try:
+        task = await service.moderation_result(task_id)
+    except TaskNotFoundError:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, detail="Task not found") from None
+    return ModerationResult(**task)

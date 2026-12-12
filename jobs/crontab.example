@@ -1,0 +1,3 @@
+# Заменить /home/user/ad-moderation-service на полный путь к своему проекту.
+# Перед установкой crontab создать папку logs. Python должен быть из .venv.
+*/5 * * * * cd /home/user/ad-moderation-service && /home/user/ad-moderation-service/.venv/bin/python -m jobs.moderation_monitor >> /home/user/ad-moderation-service/logs/cron.log 2>&1

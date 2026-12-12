@@ -1,0 +1,235 @@
+import json
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import uuid4
+
+import pytest
+
+from jobs import moderation_monitor as monitor
+from jobs import moderation_worker as worker
+from jobs.outbox_relay import publish_batch
+from settings import MODERATION_DLQ_TOPIC, MODERATION_TOPIC
+
+
+@pytest.fixture
+def event():
+    return worker.parse_event({
+        "event_id": str(uuid4()), "task_id": 1, "item_id": 2,
+        "created_at": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+@pytest.mark.parametrize("attempt, expected", [(0, 0.5), (1, 1), (2, 2), (3, 4), (4, 8), (5, 10), (10, 10)])
+@pytest.mark.parametrize("jitter", [0, 0.25, 0.5])
+def test_backoff_delay(monkeypatch, attempt, expected, jitter):
+    uniform = Mock(return_value=jitter)
+    monkeypatch.setattr(worker.random, "uniform", uniform)
+
+    delay = worker.backoff_delay(attempt)
+
+    assert delay == expected + jitter
+    assert delay <= worker.BACKOFF_CAP_S + worker.BACKOFF_JITTER_S
+    uniform.assert_called_once_with(0, worker.BACKOFF_JITTER_S)
+
+
+def test_backoff_growth(monkeypatch):
+    monkeypatch.setattr(worker.random, "uniform", lambda a, b: 0)
+    delays = [worker.backoff_delay(i) for i in range(10)]
+    assert delays == sorted(delays)
+    assert delays[-1] == worker.BACKOFF_CAP_S
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("errors, attempts, succeeds", [
+    ([worker.TemporaryModerationError("timeout")] * 2 + [True], 3, True),
+    ([worker.PermanentModerationError("deleted")], 1, False),
+    ([worker.TemporaryModerationError("timeout")] * 3, 3, False),
+    ([worker.TemporaryModerationError("timeout"), worker.PermanentModerationError("deleted")], 2, False),
+])
+async def test_retry(monkeypatch, event, errors, attempts, succeeds):
+    handle = AsyncMock(side_effect=errors)
+    sleep = AsyncMock()
+    monkeypatch.setattr(worker, "handle_event", handle)
+    monkeypatch.setattr(worker.asyncio, "sleep", sleep)
+
+    if succeeds:
+        assert await worker.handle_with_retry(None, None, event) is True
+    else:
+        with pytest.raises(type(errors[-1])) as exc:
+            await worker.handle_with_retry(None, None, event)
+        assert exc.value.attempts == attempts
+    assert handle.await_count == attempts
+    assert sleep.await_count == attempts - 1
+
+
+@pytest.mark.parametrize("raw", [b"not json", b"{", b"\xff", None, b"[]", b"{}"])
+@pytest.mark.asyncio
+async def test_invalid_message_goes_to_dlq(monkeypatch, raw):
+    handle = AsyncMock()
+    monkeypatch.setattr(worker, "handle_event", handle)
+    producer = AsyncMock()
+    msg = SimpleNamespace(value=raw, key=b"2", topic=MODERATION_TOPIC, partition=1, offset=4)
+
+    await worker.process_message(None, None, producer, msg)
+
+    handle.assert_not_awaited()
+    producer.send_and_wait.assert_awaited_once()
+    args, kwargs = producer.send_and_wait.await_args
+    assert args == (MODERATION_DLQ_TOPIC,)
+    assert kwargs["key"] == msg.key
+    data = json.loads(kwargs["value"])
+    assert data["original"] == worker.decode_message(raw)
+    assert data["error_type"] == "PermanentModerationError"
+    assert data["attempts"] == 1
+    assert data["source"] == {"topic": MODERATION_TOPIC, "partition": 1, "offset": 4}
+
+
+@pytest.mark.parametrize("error", [OSError("connection refused"), TimeoutError(), SimpleNamespace(sqlstate="08006"), SimpleNamespace(sqlstate="57P01")])
+def test_temporary_database_errors(error):
+    assert worker.is_temporary_error(error)
+
+
+def test_permanent_database_error():
+    assert not worker.is_temporary_error(SimpleNamespace(sqlstate="23505"))
+
+
+@pytest.fixture
+def fake_database():
+    conn = AsyncMock()
+
+    @asynccontextmanager
+    async def get_connection():
+        yield conn
+
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    conn.transaction = Mock(side_effect=transaction)
+    database = SimpleNamespace(get_connection=get_connection, close=AsyncMock())
+    return database, conn
+
+
+@pytest.mark.asyncio
+async def test_relay_sends_json_and_marks(fake_database):
+    database, conn = fake_database
+    conn.fetch.return_value = [{"id": 1, "topic": MODERATION_TOPIC, "key": "2", "payload": '{"task_id":1}'}]
+    producer = AsyncMock()
+
+    assert await publish_batch(database, producer) == 1
+
+    assert "FOR UPDATE SKIP LOCKED" in conn.fetch.await_args.args[0]
+    assert "published_at IS NULL" in conn.fetch.await_args.args[0]
+    producer.send_and_wait.assert_awaited_once_with(MODERATION_TOPIC, key=b"2", value=b'{"task_id":1}')
+    assert conn.execute.await_args.args[1] == 1
+    assert "published_at = now()" in conn.execute.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_relay_does_not_mark_on_send_error(fake_database):
+    database, conn = fake_database
+    conn.fetch.return_value = [{"id": 1, "topic": MODERATION_TOPIC, "key": "2", "payload": "{}"}]
+    producer = AsyncMock()
+    producer.send_and_wait.side_effect = RuntimeError("broker unavailable")
+
+    with pytest.raises(RuntimeError, match="broker unavailable"):
+        await publish_batch(database, producer)
+    conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("age, alert", [(0, False), (600, False), (601, True)])
+async def test_monitor_alert(fake_database, age, alert):
+    database, conn = fake_database
+    conn.fetchrow.side_effect = [
+        {"pending_count": 1, "oldest_pending_age_seconds": age, "failed_last_hour": 2},
+        {"outbox_unpublished_count": 3, "oldest_outbox_age_seconds": 10.0},
+    ]
+    result = await monitor.collect_metrics(database)
+    assert result["alert"] is alert
+    assert result["failed_last_hour"] == 2
+    assert result["outbox_unpublished_count"] == 3
+
+
+@pytest.fixture
+def monitor_paths(tmp_path, monkeypatch):
+    monkeypatch.setattr(monitor, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(monitor, "LOG_FILE", tmp_path / "moderation_monitor.log")
+    monkeypatch.setattr(monitor, "LOCK_FILE", tmp_path / "monitor.lock")
+    return monitor.LOG_FILE
+
+
+def test_monitor_database_unavailable(monkeypatch, monitor_paths):
+    pytest.importorskip("fcntl")
+    monkeypatch.setattr(monitor, "collect_metrics", AsyncMock(side_effect=OSError("db unavailable")))
+
+    assert monitor.main() == 1
+    record = json.loads(monitor_paths.read_text(encoding="utf-8"))
+    assert record["ok"] is False
+    assert record["error"] == "db unavailable"
+
+
+def test_monitor_does_not_overlap(monkeypatch, monitor_paths):
+    fcntl = pytest.importorskip("fcntl")
+    check = AsyncMock(return_value={"ok": True})
+    monkeypatch.setattr(monitor, "check", check)
+
+    with monitor.LOCK_FILE.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        assert monitor.main() == 0
+        check.assert_not_awaited()
+        assert not monitor_paths.exists()
+
+    assert monitor.main() == 0
+    assert json.loads(monitor_paths.read_text(encoding="utf-8")) == {"ok": True}
+
+
+@pytest.mark.asyncio
+async def test_worker_skips_registered_event(fake_database, event):
+    database, conn = fake_database
+    conn.fetchval.return_value = None
+    service = AsyncMock()
+
+    assert await worker.handle_event(database, service, event) is False
+
+    assert "ON CONFLICT DO NOTHING RETURNING event_id" in conn.fetchval.await_args.args[0]
+    conn.fetchrow.assert_not_awaited()
+    service.predict_item.assert_not_awaited()
+    conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_worker_saves_prediction(fake_database, event):
+    database, conn = fake_database
+    conn.fetchval.return_value = event.event_id
+    conn.fetchrow.return_value = {"item_id": event.item_id, "status": "pending"}
+    service = AsyncMock()
+    service.predict_item.return_value = False
+
+    assert await worker.handle_event(database, service, event) is True
+
+    service.predict_item.assert_awaited_once_with(conn, event.item_id)
+    assert "status = 'completed'" in conn.execute.await_args.args[0]
+    assert conn.execute.await_args.args[1:] == (event.task_id, False)
+
+
+@pytest.mark.asyncio
+async def test_worker_waits_to_save_failed_task(monkeypatch, event):
+    error = worker.TemporaryModerationError("db unavailable")
+    error.attempts = 3
+    retry = AsyncMock(side_effect=error)
+    finish = AsyncMock(side_effect=[OSError("db unavailable"), None])
+    sleep = AsyncMock()
+    monkeypatch.setattr(worker, "handle_with_retry", retry)
+    monkeypatch.setattr(worker, "finish_failed", finish)
+    monkeypatch.setattr(worker.asyncio, "sleep", sleep)
+    msg = SimpleNamespace(value=event.model_dump_json().encode(), partition=1, offset=3)
+
+    await worker.process_message(None, None, None, msg)
+
+    retry.assert_awaited_once()
+    assert finish.await_count == 2
+    assert finish.await_args.args[-1].attempts == 3
+    sleep.assert_awaited_once_with(worker.RECONNECT_INTERVAL)

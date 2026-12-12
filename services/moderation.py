@@ -3,16 +3,24 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from domain import PredictionData
 from repositories.items import ItemRepository
 from repositories.moderation import ModerationRepository
+from repositories.moderation_tasks import ModerationTaskRepository
+from repositories.outbox import OutboxRepository
+from settings import MODERATION_TOPIC
 
 if TYPE_CHECKING:
     from asyncpg import Connection
 
 
 class ItemNotFoundError(Exception):
+    pass
+
+
+class TaskNotFoundError(Exception):
     pass
 
 
@@ -34,9 +42,41 @@ class ModerationService:
 
     async def simple_predict(self, item_id: int) -> bool:
         async with self._connection_factory() as conn:
-            ad = await ItemRepository(conn).get_for_prediction(item_id)
+            return await self.predict_item(conn, item_id)
 
+    async def predict_item(self, conn: Connection, item_id: int) -> bool:
+        ad = await ItemRepository(conn).get_for_prediction(item_id)
         if ad is None:
             raise ItemNotFoundError
 
         return self.predict(ad)
+
+    async def async_predict(self, item_id: int) -> int:
+        async with self._connection_factory() as conn:
+            async with conn.transaction():
+                # Проверяем объявление до создания задачи и держим блокировку до коммита.
+                exists = await conn.fetchval(
+                    "SELECT id FROM items WHERE id = $1 FOR KEY SHARE", item_id,
+                )
+                if exists is None:
+                    raise ItemNotFoundError
+
+                task = await ModerationTaskRepository(conn).create(item_id)
+                event_id = uuid4()
+                await OutboxRepository(conn).insert(
+                    event_id, MODERATION_TOPIC, str(item_id),
+                    {
+                        "event_id": str(event_id),
+                        "task_id": task["id"],
+                        "item_id": item_id,
+                        "created_at": task["created_at"].isoformat(),
+                    },
+                )
+                return task["id"]
+
+    async def moderation_result(self, task_id: int) -> dict:
+        async with self._connection_factory() as conn:
+            task = await ModerationTaskRepository(conn).get(task_id)
+        if task is None:
+            raise TaskNotFoundError
+        return dict(task)

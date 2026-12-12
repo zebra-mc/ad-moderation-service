@@ -1,87 +1,9 @@
-import os
-
 import pytest
-import pytest_asyncio
-from httpx import ASGITransport, AsyncClient
 
 from domain import PredictionData
-from main import create_app
 from repositories.items import ItemRepository
-from repositories.users import UserRepository
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
-
-
-DEFAULT_TEST_DATABASE_URL = "postgresql://postgres:postgres@localhost:5436/hw_test"
-
-
-@pytest_asyncio.fixture
-async def integration_app():
-    test_app = create_app(os.getenv("TEST_DATABASE_URL", DEFAULT_TEST_DATABASE_URL))
-    # HTTPX ASGITransport не запускает lifespan автоматически.
-    async with test_app.router.lifespan_context(test_app):
-        # Проверяем реальную БД до любых тестовых записей и удалений.
-        async with test_app.state.database.get_connection() as conn:
-            if await conn.fetchval("SELECT current_database()") != "hw_test":
-                pytest.fail("Integration tests must use the hw_test database")
-        yield test_app
-
-
-@pytest_asyncio.fixture
-async def db_connection(integration_app):
-    async with integration_app.state.database.get_connection() as conn:
-        yield conn
-
-
-@pytest_asyncio.fixture
-async def create_user(db_connection):
-    repository = UserRepository(db_connection)
-    user_ids = []
-
-    async def create(
-        first_name="Иван", last_name="Иванов", is_verified=False, violations_qty=0,
-    ):
-        user_id = await repository.create(first_name, last_name, is_verified, violations_qty)
-        user_ids.append(user_id)
-        return user_id
-
-    try:
-        yield create
-    finally:
-        # Объявления удаляются вместе с пользователем благодаря ON DELETE CASCADE.
-        for user_id in user_ids:
-            await db_connection.execute("DELETE FROM users WHERE id = $1", user_id)
-
-
-@pytest.fixture
-def create_ad(db_connection, create_user, valid_ad):
-    async def create(is_verified_seller=False, images_qty=0):
-        seller_id = await create_user(is_verified=is_verified_seller, violations_qty=2)
-        ad = valid_ad | {
-            "seller_id": seller_id,
-            "is_verified_seller": is_verified_seller,
-            "images_qty": images_qty,
-        }
-        ad["item_id"] = await ItemRepository(db_connection).create(
-            seller_id, ad["name"], ad["description"], ad["category"], images_qty,
-        )
-        return ad
-
-    return create
-
-
-@pytest_asyncio.fixture
-async def async_client(integration_app):
-    transport = ASGITransport(app=integration_app, raise_app_exceptions=False)
-    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-        yield client
-
-
-@pytest_asyncio.fixture
-async def missing_item_id(db_connection, create_ad):
-    ad = await create_ad()
-    await db_connection.execute("DELETE FROM items WHERE id = $1", ad["item_id"])
-    return ad["item_id"]
 
 
 async def test_create_user(db_connection, create_user):

@@ -1,0 +1,358 @@
+import json
+from contextlib import asynccontextmanager
+from datetime import datetime
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock
+from uuid import UUID, uuid4
+
+import pytest
+import pytest_asyncio
+
+from jobs import moderation_monitor as monitor
+from jobs import moderation_worker as worker
+from jobs.outbox_relay import publish_batch
+from repositories.outbox import OutboxRepository
+from settings import MODERATION_DLQ_TOPIC, MODERATION_TOPIC
+
+pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+@pytest_asyncio.fixture
+async def moderation_ad(db_connection, create_ad):
+    ad = await create_ad()
+    item_id = ad["item_id"]
+    try:
+        yield ad
+    finally:
+        await db_connection.execute(
+            """
+            DELETE FROM processed_events WHERE event_id IN (
+                SELECT event_id FROM outbox WHERE topic = $1 AND key = $2
+            )
+            """,
+            MODERATION_TOPIC, str(item_id),
+        )
+        await db_connection.execute(
+            "DELETE FROM outbox WHERE topic = $1 AND key = $2", MODERATION_TOPIC, str(item_id),
+        )
+        await db_connection.execute("DELETE FROM moderation_results WHERE item_id = $1", item_id)
+
+
+@pytest_asyncio.fixture
+async def task(async_client, moderation_ad, db_connection):
+    item_id = moderation_ad["item_id"]
+    response = await async_client.post("/async_predict", json={"item_id": item_id})
+    assert response.status_code == 202, response.text
+    task_id = response.json()["task_id"]
+    row = await db_connection.fetchrow(
+        "SELECT event_id, payload, topic, key, published_at FROM outbox WHERE key = $1 AND topic = $2",
+        str(item_id), MODERATION_TOPIC,
+    )
+    payload = json.loads(row["payload"])
+    msg = SimpleNamespace(
+        topic=row["topic"], key=row["key"].encode(), value=row["payload"].encode(),
+        partition=1, offset=8,
+    )
+    return SimpleNamespace(id=task_id, item_id=item_id, row=row, payload=payload, msg=msg)
+
+
+async def get_result(client, task_id):
+    response = await client.get(f"/moderation_result/{task_id}")
+    assert response.status_code == 200
+    return response.json()
+
+
+async def test_task_and_event_created(async_client, db_connection, task):
+    row = await db_connection.fetchrow("SELECT * FROM moderation_results WHERE id = $1", task.id)
+    assert row["item_id"] == task.item_id
+    assert row["status"] == "pending"
+    assert row["is_violation"] is None
+    assert row["error_message"] is None
+    assert row["processed_at"] is None
+    assert task.row["published_at"] is None
+    assert task.row["topic"] == MODERATION_TOPIC
+    assert task.row["key"] == str(task.item_id)
+    assert set(task.payload) == {"event_id", "task_id", "item_id", "created_at"}
+    assert UUID(task.payload["event_id"]) == task.row["event_id"]
+    assert task.payload["task_id"] == task.id
+    assert task.payload["item_id"] == task.item_id
+    assert datetime.fromisoformat(task.payload["created_at"]) == row["created_at"]
+    assert await get_result(async_client, task.id) == {
+        "task_id": task.id, "status": "pending", "is_violation": None, "error_message": None,
+    }
+
+
+async def test_task_not_created_for_missing_item(async_client, db_connection, missing_item_id):
+    response = await async_client.post("/async_predict", json={"item_id": missing_item_id})
+    assert response.status_code == 404
+    assert await db_connection.fetchval(
+        "SELECT count(*) FROM moderation_results WHERE item_id = $1", missing_item_id,
+    ) == 0
+    assert await db_connection.fetchval(
+        "SELECT count(*) FROM outbox WHERE key = $1 AND topic = $2", str(missing_item_id), MODERATION_TOPIC,
+    ) == 0
+
+
+async def test_task_result_missing(async_client, task, db_connection):
+    await db_connection.execute("DELETE FROM moderation_results WHERE id = $1", task.id)
+    response = await async_client.get(f"/moderation_result/{task.id}")
+    assert response.status_code == 404
+
+
+async def test_task_rolled_back_when_outbox_fails(async_client, db_connection, moderation_ad, monkeypatch):
+    insert = OutboxRepository.insert
+
+    async def broken_insert(self, *args):
+        await insert(self, *args)
+        # Реальная ошибка SQL после записи обеих строк.
+        await self.conn.execute("SELECT 1 / 0")
+
+    monkeypatch.setattr(OutboxRepository, "insert", broken_insert)
+    item_id = moderation_ad["item_id"]
+    response = await async_client.post("/async_predict", json={"item_id": item_id})
+    assert response.status_code == 500
+    assert await db_connection.fetchval(
+        "SELECT count(*) FROM moderation_results WHERE item_id = $1", item_id,
+    ) == 0
+    assert await db_connection.fetchval(
+        "SELECT count(*) FROM outbox WHERE key = $1 AND topic = $2", str(item_id), MODERATION_TOPIC,
+    ) == 0
+
+
+@pytest_asyncio.fixture
+async def isolated_database(db_connection):
+    # Relay и монитор работают со всей таблицей. В тесте изолируем их от чужих записей.
+    await db_connection.execute("CREATE TEMP TABLE outbox (LIKE public.outbox INCLUDING ALL)")
+    await db_connection.execute("CREATE TEMP TABLE moderation_results (LIKE public.moderation_results INCLUDING ALL)")
+
+    @asynccontextmanager
+    async def connection():
+        yield db_connection
+
+    try:
+        yield SimpleNamespace(get_connection=connection)
+    finally:
+        await db_connection.execute("DROP TABLE pg_temp.outbox, pg_temp.moderation_results")
+
+
+@pytest_asyncio.fixture
+async def relay_events(isolated_database, db_connection):
+    repo = OutboxRepository(db_connection)
+    ids = [uuid4() for _ in range(3)]
+    for i, event_id in enumerate(ids):
+        await repo.insert(event_id, MODERATION_TOPIC, str(i + 1), {"event_id": str(event_id)})
+    await db_connection.execute("UPDATE outbox SET published_at = now() WHERE event_id = $1", ids[2])
+    return ids
+
+
+async def test_relay_publishes_only_pending(isolated_database, db_connection, relay_events):
+    producer = AsyncMock()
+    published_before = await db_connection.fetchval(
+        "SELECT published_at FROM outbox WHERE event_id = $1", relay_events[2],
+    )
+    assert await publish_batch(isolated_database, producer) == 2
+    assert producer.send_and_wait.await_count == 2
+    for call, event_id, key in zip(producer.send_and_wait.await_args_list, relay_events, [b"1", b"2"]):
+        assert call.args == (MODERATION_TOPIC,)
+        assert call.kwargs["key"] == key
+        assert json.loads(call.kwargs["value"]) == {"event_id": str(event_id)}
+    assert await db_connection.fetchval("SELECT count(*) FROM outbox WHERE published_at IS NULL") == 0
+    assert await db_connection.fetchval(
+        "SELECT published_at FROM outbox WHERE event_id = $1", relay_events[2],
+    ) == published_before
+    assert await publish_batch(isolated_database, producer) == 0
+    assert producer.send_and_wait.await_count == 2
+
+
+async def test_relay_rolls_back_on_broker_error(isolated_database, db_connection, relay_events):
+    producer = AsyncMock()
+    producer.send_and_wait.side_effect = [None, RuntimeError("broker unavailable")]
+    with pytest.raises(RuntimeError, match="broker unavailable"):
+        await publish_batch(isolated_database, producer)
+    assert await db_connection.fetchval("SELECT count(*) FROM outbox WHERE published_at IS NULL") == 2
+
+    producer.send_and_wait.side_effect = None
+    assert await publish_batch(isolated_database, producer) == 2
+    assert await db_connection.fetchval("SELECT count(*) FROM outbox WHERE published_at IS NULL") == 0
+
+
+@pytest.fixture
+def worker_dependencies(integration_app, monkeypatch):
+    database = integration_app.state.database
+    service = integration_app.state.moderation_service
+    producer, consumer = AsyncMock(), AsyncMock()
+    sleep = AsyncMock()
+    monkeypatch.setattr(worker.asyncio, "sleep", sleep)
+    return SimpleNamespace(database=database, service=service, producer=producer, consumer=consumer, sleep=sleep)
+
+
+async def consume(deps, task):
+    await worker.consume_message(deps.database, deps.service, deps.producer, deps.consumer, task.msg)
+
+
+def assert_commit(deps, task, count=1):
+    from aiokafka import TopicPartition
+
+    assert deps.consumer.commit.await_count == count
+    assert deps.consumer.commit.await_args.args == ({
+        TopicPartition(task.msg.topic, task.msg.partition): task.msg.offset + 1,
+    },)
+
+
+async def assert_processed(db_connection, task):
+    assert await db_connection.fetchval(
+        "SELECT count(*) FROM processed_events WHERE event_id = $1", task.row["event_id"],
+    ) == 1
+    assert await db_connection.fetchval(
+        "SELECT processed_at FROM moderation_results WHERE id = $1", task.id,
+    ) is not None
+
+
+async def test_worker_deduplicates(db_connection, async_client, task, worker_dependencies, monkeypatch):
+    deps = worker_dependencies
+    predict = Mock(wraps=deps.service.predict)
+    monkeypatch.setattr(deps.service, "predict", predict)
+
+    await consume(deps, task)
+    await consume(deps, task)
+
+    predict.assert_called_once()
+    deps.producer.send_and_wait.assert_not_awaited()
+    assert_commit(deps, task, count=2)
+    assert await get_result(async_client, task.id) == {
+        "task_id": task.id, "status": "completed", "is_violation": True, "error_message": None,
+    }
+    await assert_processed(db_connection, task)
+
+
+async def test_worker_retries_then_completes(db_connection, async_client, task, worker_dependencies, monkeypatch):
+    deps = worker_dependencies
+    predict = AsyncMock(side_effect=[TimeoutError("model timeout"), OSError("db unavailable"), False])
+    monkeypatch.setattr(deps.service, "predict_item", predict)
+
+    await consume(deps, task)
+
+    assert predict.await_count == 3
+    assert deps.sleep.await_count == 2
+    deps.producer.send_and_wait.assert_not_awaited()
+    assert_commit(deps, task)
+    assert await get_result(async_client, task.id) == {
+        "task_id": task.id, "status": "completed", "is_violation": False, "error_message": None,
+    }
+    await assert_processed(db_connection, task)
+
+
+async def assert_failed(deps, async_client, db_connection, task, error_type, error, attempts):
+    result = await get_result(async_client, task.id)
+    assert result == {"task_id": task.id, "status": "failed", "is_violation": None, "error_message": error}
+    deps.producer.send_and_wait.assert_awaited_once()
+    args, kwargs = deps.producer.send_and_wait.await_args
+    assert args == (MODERATION_DLQ_TOPIC,)
+    assert kwargs["key"] == task.msg.key
+    data = json.loads(kwargs["value"])
+    assert data["original"] == json.loads(task.msg.value)
+    assert data["error_type"] == error_type
+    assert data["error"] == error
+    assert data["attempts"] == attempts
+    assert datetime.fromisoformat(data["failed_at"]).tzinfo is not None
+    assert data["source"] == {"topic": task.msg.topic, "partition": task.msg.partition, "offset": task.msg.offset}
+    await assert_processed(db_connection, task)
+
+
+async def test_worker_deleted_item(db_connection, async_client, task, worker_dependencies, monkeypatch):
+    deps = worker_dependencies
+    await db_connection.execute("DELETE FROM items WHERE id = $1", task.item_id)
+    predict = AsyncMock(wraps=deps.service.predict_item)
+    monkeypatch.setattr(deps.service, "predict_item", predict)
+
+    await consume(deps, task)
+    await consume(deps, task)
+
+    predict.assert_awaited_once()
+    deps.sleep.assert_not_awaited()
+    assert_commit(deps, task, count=2)
+    await assert_failed(deps, async_client, db_connection, task, "PermanentModerationError", "Item not found", 1)
+
+
+async def test_worker_exhausted_retries(db_connection, async_client, task, worker_dependencies, monkeypatch):
+    deps = worker_dependencies
+    predict = AsyncMock(side_effect=worker.TemporaryModerationError("model timeout"))
+    monkeypatch.setattr(deps.service, "predict_item", predict)
+
+    await consume(deps, task)
+
+    assert predict.await_count == 3
+    assert deps.sleep.await_count == 2
+    assert_commit(deps, task)
+    await assert_failed(deps, async_client, db_connection, task, "TemporaryModerationError", "model timeout", 3)
+
+
+async def test_worker_does_not_commit_if_dlq_fails(db_connection, async_client, task, worker_dependencies, monkeypatch):
+    deps = worker_dependencies
+    monkeypatch.setattr(deps.service, "predict_item", AsyncMock(side_effect=worker.PermanentModerationError("deleted")))
+    deps.producer.send_and_wait.side_effect = RuntimeError("broker unavailable")
+
+    with pytest.raises(RuntimeError, match="broker unavailable"):
+        await consume(deps, task)
+    deps.consumer.commit.assert_not_awaited()
+    assert (await get_result(async_client, task.id))["status"] == "pending"
+    assert await db_connection.fetchval(
+        "SELECT count(*) FROM processed_events WHERE event_id = $1", task.row["event_id"],
+    ) == 0
+
+    deps.producer.send_and_wait.reset_mock(side_effect=True)
+    await consume(deps, task)
+    assert_commit(deps, task)
+    await assert_failed(deps, async_client, db_connection, task, "PermanentModerationError", "deleted", 1)
+
+
+@pytest.mark.parametrize("missing_field", ["created_at", "task_id"])
+async def test_worker_invalid_event(db_connection, async_client, task, worker_dependencies, monkeypatch, missing_field):
+    deps = worker_dependencies
+    body = task.payload.copy()
+    del body[missing_field]
+    task.msg.value = json.dumps(body).encode()
+    predict = AsyncMock()
+    monkeypatch.setattr(deps.service, "predict_item", predict)
+
+    await consume(deps, task)
+
+    predict.assert_not_awaited()
+    deps.sleep.assert_not_awaited()
+    assert_commit(deps, task)
+    result = await get_result(async_client, task.id)
+    assert result["status"] == "failed"
+    assert "Invalid moderation event" in result["error_message"]
+    await assert_failed(deps, async_client, db_connection, task, "PermanentModerationError", result["error_message"], 1)
+
+
+async def test_monitor_metrics(isolated_database, db_connection):
+    empty = await monitor.collect_metrics(isolated_database)
+    assert empty == {
+        "pending_count": 0, "oldest_pending_age_seconds": 0.0, "failed_last_hour": 0,
+        "outbox_unpublished_count": 0, "oldest_outbox_age_seconds": 0.0, "alert": False,
+    }
+    await db_connection.execute(
+        """
+        INSERT INTO moderation_results (item_id, status, created_at, processed_at)
+        VALUES (1, 'pending', now() - interval '11 minutes', NULL),
+               (2, 'pending', now() - interval '1 minute', NULL),
+               (3, 'failed', now() - interval '20 minutes', now() - interval '5 minutes'),
+               (4, 'failed', now() - interval '2 hours', now() - interval '2 hours')
+        """,
+    )
+    await db_connection.execute(
+        """
+        INSERT INTO outbox (event_id, topic, key, payload, created_at, published_at)
+        VALUES ($1, $3, '1', '{}', now() - interval '3 minutes', NULL),
+               ($2, $3, '2', '{}', now() - interval '1 hour', now())
+        """,
+        uuid4(), uuid4(), MODERATION_TOPIC,
+    )
+    result = await monitor.collect_metrics(isolated_database)
+    assert result["pending_count"] == 2
+    assert result["oldest_pending_age_seconds"] >= 660
+    assert result["failed_last_hour"] == 1
+    assert result["outbox_unpublished_count"] == 1
+    assert 180 <= result["oldest_outbox_age_seconds"] < 300
+    assert result["alert"] is True

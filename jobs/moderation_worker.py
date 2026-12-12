@@ -1,0 +1,232 @@
+import asyncio
+import base64
+import json
+import logging
+import os
+import random
+from datetime import datetime, timezone
+from uuid import UUID
+
+from pydantic import ValidationError
+
+from database import DEFAULT_DATABASE_URL, Database
+from jobs.kafka import get_consumer, get_producer
+from repositories.moderation import ModerationRepository
+from repositories.moderation_tasks import ModerationTaskRepository
+from schemas.moderation import ModerationEvent
+from services.moderation import ItemNotFoundError, ModerationService
+from settings import MODERATION_DLQ_TOPIC
+
+logger = logging.getLogger(__name__)
+MAX_ATTEMPTS = 3
+BACKOFF_BASE_S = 0.5
+BACKOFF_CAP_S = 10.0
+BACKOFF_JITTER_S = 0.5
+RECONNECT_INTERVAL = 5
+
+
+class TemporaryModerationError(Exception):
+    attempts = 1
+
+
+class PermanentModerationError(Exception):
+    attempts = 1
+
+
+def backoff_delay(attempt: int) -> float:
+    return min(BACKOFF_BASE_S * 2 ** attempt, BACKOFF_CAP_S) + random.uniform(
+        0, BACKOFF_JITTER_S,
+    )
+
+
+def is_temporary_error(error: Exception) -> bool:
+    if isinstance(error, (OSError, TimeoutError, TemporaryModerationError)):
+        return True
+    # Ошибки подключения, перезапуск БД, конфликт транзакций и нехватка ресурсов.
+    sqlstate = getattr(error, "sqlstate", None) or ""
+    return sqlstate.startswith(("08", "53")) or sqlstate in {
+        "57P01", "57P02", "57P03", "57014", "40001", "40P01", "55P03",
+    }
+
+
+def error_text(error: Exception) -> str:
+    return str(error) or type(error).__name__
+
+
+def decode_message(raw: bytes | None):
+    if raw is None:
+        return None
+    try:
+        text = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"raw_base64": base64.b64encode(raw).decode("ascii")}
+    try:
+        original = json.loads(text)
+        # NaN и Infinity не являются значениями JSON.
+        json.dumps(original, allow_nan=False)
+        return original
+    except (ValueError, RecursionError):
+        return text
+
+
+def parse_event(original) -> ModerationEvent:
+    try:
+        return ModerationEvent.model_validate(original)
+    except ValidationError as error:
+        raise PermanentModerationError(f"Invalid moderation event: {error}") from error
+
+
+async def handle_event(database: Database, service: ModerationService, event: ModerationEvent) -> bool:
+    try:
+        async with database.get_connection() as conn:
+            async with conn.transaction():
+                tasks = ModerationTaskRepository(conn)
+                if not await tasks.register_event(event.event_id):
+                    logger.info("Skipping duplicate event %s", event.event_id)
+                    return False
+
+                task = await tasks.get_for_update(event.task_id)
+                if task is None:
+                    raise PermanentModerationError("Task not found")
+                if task["item_id"] != event.item_id:
+                    raise PermanentModerationError("Item id does not match task")
+                if task["status"] != "pending":
+                    logger.info("Task %s is already finished", event.task_id)
+                    return False
+
+                result = await service.predict_item(conn, event.item_id)
+                await tasks.complete(event.task_id, result)
+        logger.info("Task %s completed", event.task_id)
+        return True
+    except (TemporaryModerationError, PermanentModerationError):
+        raise
+    except ItemNotFoundError:
+        raise PermanentModerationError("Item not found") from None
+    except Exception as error:
+        if is_temporary_error(error):
+            raise TemporaryModerationError(error_text(error)) from error
+        raise PermanentModerationError(error_text(error)) from error
+
+
+async def handle_with_retry(database: Database, service: ModerationService, event: ModerationEvent) -> bool:
+    for attempt in range(MAX_ATTEMPTS):
+        try:
+            return await handle_event(database, service, event)
+        except PermanentModerationError as error:
+            error.attempts = attempt + 1
+            raise
+        except TemporaryModerationError as error:
+            error.attempts = attempt + 1
+            if error.attempts == MAX_ATTEMPTS:
+                raise
+            delay = backoff_delay(attempt)
+            logger.warning("Task %s: %s, retry in %.2fs", event.task_id, error, delay)
+            await asyncio.sleep(delay)
+
+
+async def send_to_dlq(producer, msg, original, error, attempts: int) -> None:
+    record = {
+        "original": original,
+        "error_type": type(error).__name__,
+        "error": error_text(error),
+        "attempts": attempts,
+        "failed_at": datetime.now(timezone.utc).isoformat(),
+        "source": {"topic": msg.topic, "partition": msg.partition, "offset": msg.offset},
+    }
+    await producer.send_and_wait(
+        MODERATION_DLQ_TOPIC, key=msg.key,
+        value=json.dumps(record, ensure_ascii=True).encode("utf-8"),
+    )
+
+
+def get_message_ids(original) -> tuple[UUID | None, int | None]:
+    # Даже у невалидного события иногда можно определить задачу.
+    if not isinstance(original, dict):
+        return None, None
+    try:
+        event_id = UUID(original.get("event_id"))
+    except (ValueError, TypeError, AttributeError):
+        event_id = None
+    task_id = original.get("task_id")
+    if type(task_id) is not int or not 0 < task_id <= 2**63 - 1:
+        task_id = None
+    return event_id, task_id
+
+
+async def finish_failed(database: Database, producer, msg, original, error) -> None:
+    event_id, task_id = get_message_ids(original)
+    if event_id is None and task_id is None:
+        await send_to_dlq(producer, msg, original, error, error.attempts)
+        return
+
+    async with database.get_connection() as conn:
+        async with conn.transaction():
+            tasks = ModerationTaskRepository(conn)
+            if event_id is not None:
+                if not await tasks.register_event(event_id):
+                    logger.info("Skipping duplicate event %s", event_id)
+                    return
+                # Если payload повредился, пробуем найти исходный task_id в outbox.
+                payload = await conn.fetchval(
+                    "SELECT payload FROM outbox WHERE event_id = $1", event_id,
+                )
+                if payload is not None:
+                    _, original_task_id = get_message_ids(json.loads(payload))
+                    task_id = original_task_id or task_id
+            if task_id is not None:
+                await tasks.fail(task_id, error_text(error))
+            # Если отправка в DLQ не удалась, изменения в БД тоже откатятся.
+            await send_to_dlq(producer, msg, original, error, error.attempts)
+
+
+async def process_message(database: Database, service: ModerationService, producer, msg) -> None:
+    original = decode_message(msg.value)
+    try:
+        event = parse_event(original)
+        await handle_with_retry(database, service, event)
+    except (TemporaryModerationError, PermanentModerationError) as error:
+        logger.error("Message %s:%s failed: %s", msg.partition, msg.offset, error)
+        # Если БД лежит, дожидаемся возможности записать failed, не коммитя offset.
+        while True:
+            try:
+                await finish_failed(database, producer, msg, original, error)
+                break
+            except Exception as finish_error:
+                if not is_temporary_error(finish_error):
+                    raise
+                logger.warning("Could not finish failed task: %s", finish_error)
+                await asyncio.sleep(RECONNECT_INTERVAL)
+
+
+async def consume_message(database: Database, service: ModerationService, producer, consumer, msg) -> None:
+    from aiokafka import TopicPartition
+
+    await process_message(database, service, producer, msg)
+    # Коммитим только offset обработанной партиции, а не позицию всего consumer.
+    await consumer.commit({TopicPartition(msg.topic, msg.partition): msg.offset + 1})
+
+
+async def main() -> None:
+    database = Database(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
+    service = ModerationService(ModerationRepository(), database.get_connection)
+    try:
+        while True:
+            try:
+                async with get_producer() as producer, get_consumer() as consumer:
+                    logger.info("Moderation worker started")
+                    async for msg in consumer:
+                        await consume_message(database, service, producer, consumer, msg)
+            except Exception:
+                # Пересоздаем consumer: неуспешный offset будет прочитан повторно.
+                logger.exception("Worker error, reconnecting")
+                await asyncio.sleep(RECONNECT_INTERVAL)
+    finally:
+        await database.close()
+
+
+if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    try:
+        asyncio.run(main())
+    except KeyboardInterrupt:
+        pass

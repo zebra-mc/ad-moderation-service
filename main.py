@@ -64,7 +64,12 @@ def create_app(database_url: str | None = None) -> FastAPI:
 
     def custom_openapi():
         schema = default_openapi()
-        for path, method in (("/predict", "post"), ("/simple_predict", "get")):
+        for path, method in (
+            ("/predict", "post"),
+            ("/simple_predict", "get"),
+            ("/async_predict", "post"),
+            ("/moderation_result/{task_id}", "get"),
+        ):
             schema["paths"][path][method]["responses"].pop("422", None)
         return schema
 
