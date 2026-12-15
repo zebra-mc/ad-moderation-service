@@ -52,7 +52,7 @@ async def test_item_cache_miss(repository, valid_ad, value):
 
     assert await repo.get_item(valid_ad["item_id"], predict) is value
     repo.cache.get.assert_awaited_once_with(f"item:{valid_ad['item_id']}")
-    conn.fetchrow.assert_awaited_once()
+    assert conn.fetchrow.await_count == 2
     predict.assert_awaited_once_with(PredictionData(**valid_ad))
     repo.cache.set.assert_awaited_once_with(f"item:{valid_ad['item_id']}", value)
 
@@ -120,7 +120,10 @@ async def test_task_update_invalidates_cache(repository, method, value):
     tasks = ModerationTaskRepository(conn, repo.cache)
 
     await getattr(tasks, method)(7, value)
-    conn.execute.assert_awaited_once()
+    if method == "complete":
+        conn.execute.assert_awaited_once()
+    else:
+        conn.fetchval.assert_awaited_once()
     repo.cache.delete.assert_awaited_once_with("task:7")
 
 

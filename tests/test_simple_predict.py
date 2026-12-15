@@ -63,7 +63,7 @@ def test_simple_predict_openapi(client):
 
     assert response.status_code == 200
     operation = response.json()["paths"]["/simple_predict"]["get"]
-    assert set(operation["responses"]) == {"200", "400", "404", "500"}
+    assert set(operation["responses"]) == {"200", "400", "404", "500", "503"}
     assert len(operation["parameters"]) == 1
     param = operation["parameters"][0]
     assert param["name"] == "item_id"

@@ -48,6 +48,7 @@ def validate_task_id(value: str | int) -> str | int:
         200: {"description": "true - нарушение найдено, false - нарушения нет"},
         400: {"description": "Некорректные входные данные"},
         500: {"description": "Внутренняя ошибка сервера"},
+        503: {"description": "Временная недоступность сервиса"},
     },
 )
 async def predict(
@@ -68,6 +69,7 @@ async def predict(
         400: {"description": "Некорректный идентификатор объявления"},
         404: {"description": "Объявление не найдено"},
         500: {"description": "Внутренняя ошибка сервера"},
+        503: {"description": "Временная недоступность сервиса"},
     },
 )
 async def simple_predict(
@@ -90,6 +92,7 @@ async def simple_predict(
         400: {"description": "Некорректный идентификатор объявления"},
         404: {"description": "Объявление не найдено"},
         500: {"description": "Внутренняя ошибка сервера"},
+        503: {"description": "Временная недоступность сервиса"},
     },
 )
 async def async_predict(
@@ -109,6 +112,7 @@ async def async_predict(
         400: {"description": "Некорректный идентификатор задачи"},
         404: {"description": "Задача не найдена"},
         500: {"description": "Внутренняя ошибка сервера"},
+        503: {"description": "Временная недоступность сервиса"},
     },
 )
 async def moderation_result(
@@ -129,6 +133,7 @@ async def moderation_result(
         400: {"description": "Некорректный идентификатор объявления"},
         404: {"description": "Объявление не найдено"},
         500: {"description": "Внутренняя ошибка сервера"},
+        503: {"description": "Временная недоступность сервиса"},
     },
 )
 async def close(

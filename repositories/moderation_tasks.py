@@ -33,10 +33,16 @@ class ModerationTaskRepository:
             task_id,
         )
 
-    async def get_for_update(self, task_id: int):
+    async def get_state(self, task_id: int, *, for_update: bool = False):
         return await self.conn.fetchrow(
-            "SELECT item_id, status FROM moderation_results WHERE id = $1 FOR UPDATE",
+            "SELECT item_id, status FROM moderation_results WHERE id = $1"
+            + (" FOR UPDATE" if for_update else ""),
             task_id,
+        )
+
+    async def is_processed(self, event_id: UUID) -> bool:
+        return await self.conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)", event_id,
         )
 
     async def register_event(self, event_id: UUID) -> bool:
@@ -62,18 +68,21 @@ class ModerationTaskRepository:
         if self.cache is not None:
             await self.cache.delete(f"task:{task_id}")
 
-    async def fail(self, task_id: int, error_message: str) -> None:
-        await self.conn.execute(
+    async def fail(self, task_id: int, error_message: str):
+        created_at = await self.conn.fetchval(
             """
             UPDATE moderation_results
             SET status = 'failed', is_violation = NULL,
                 error_message = $2, processed_at = now()
             WHERE id = $1 AND status = 'pending'
+            RETURNING created_at
             """,
             task_id, error_message,
         )
         if self.cache is not None:
             await self.cache.delete(f"task:{task_id}")
+
+        return created_at
 
     async def delete_for_item(self, item_id: int) -> list[int]:
         rows = await self.conn.fetch(

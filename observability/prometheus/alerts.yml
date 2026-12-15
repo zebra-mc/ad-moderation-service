@@ -1,0 +1,20 @@
+groups:
+  - name: moderation-slo
+    rules:
+      - alert: SimplePredictErrorBudgetBurn
+        expr: |
+          (
+            sum(rate(http_requests_total{job="api",method="GET",path="/simple_predict",status=~"5.."}[1h]))
+            / sum(rate(http_requests_total{job="api",method="GET",path="/simple_predict"}[1h]))
+          ) / 0.005 > 14.4
+          and
+          (
+            sum(rate(http_requests_total{job="api",method="GET",path="/simple_predict",status=~"5.."}[5m]))
+            / sum(rate(http_requests_total{job="api",method="GET",path="/simple_predict"}[5m]))
+          ) / 0.005 > 14.4
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: Simple predict availability budget is burning too fast
+          description: The 1h and 5m burn rates are both above 14.4.

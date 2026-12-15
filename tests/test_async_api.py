@@ -79,9 +79,9 @@ def test_moderation_result_not_found(client, mock_tasks):
 
 def test_async_openapi(client):
     paths = client.get("/openapi.json").json()["paths"]
-    assert set(paths["/async_predict"]["post"]["responses"]) == {"202", "400", "404", "500"}
+    assert set(paths["/async_predict"]["post"]["responses"]) == {"202", "400", "404", "500", "503"}
     assert set(paths["/moderation_result/{task_id}"]["get"]["responses"]) == {
-        "200", "400", "404", "500",
+        "200", "400", "404", "500", "503",
     }
 
 

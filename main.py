@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -5,12 +6,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request, status
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, Response
+from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
-from database import DEFAULT_DATABASE_URL, Database
+from database import DEFAULT_DATABASE_URL, Database, DatabaseUnavailableError
+from observability.metrics import MetricsMiddleware
 from repositories.moderation import ModerationRepository
 from routers.moderation import router as moderation_router
-from services.moderation import ModerationService
+from services.moderation import ModelError, ModelTimeoutError, ModerationService
 from settings import REDIS_URL
 from storages.predictions import PredictionCache
 
@@ -63,9 +66,49 @@ def create_app(
                 await database.close()
 
     app = FastAPI(title="Ad moderation service", lifespan=lifespan)
+    app.add_middleware(MetricsMiddleware)
     app.include_router(moderation_router)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)
+
+    @app.exception_handler(ModelTimeoutError)
+    async def model_timeout(request: Request, exc: ModelTimeoutError):
+        return JSONResponse(status_code=503, content={"detail": "Model timeout. Try /async_predict."})
+
+    @app.exception_handler(ModelError)
+    async def model_error(request: Request, exc: ModelError):
+        return JSONResponse(status_code=503, content={"detail": "Model unavailable"})
+
+    @app.exception_handler(DatabaseUnavailableError)
+    async def database_unavailable(request: Request, exc: DatabaseUnavailableError):
+        return JSONResponse(status_code=503, content={"detail": "Database unavailable"})
+
+    @app.get("/metrics", include_in_schema=False)
+    async def metrics():
+        return Response(generate_latest(), headers={"Content-Type": CONTENT_TYPE_LATEST})
+
+    @app.get("/health/live")
+    async def live():
+        return {"status": "ok"}
+
+    @app.get("/health/ready")
+    async def ready(request: Request):
+        unavailable = []
+        try:
+            async with asyncio.timeout(1):
+                async with request.app.state.database.get_connection() as conn:
+                    await conn.fetchval("SELECT 1", timeout=0.5)
+        except Exception:
+            unavailable.append("postgresql")
+        try:
+            async with asyncio.timeout(0.4):
+                if not await request.app.state.prediction_cache.ping():
+                    unavailable.append("redis")
+        except Exception:
+            unavailable.append("redis")
+        if "postgresql" in unavailable:
+            return JSONResponse(status_code=503, content={"status": "unavailable", "unavailable": unavailable})
+        return {"status": "degraded" if unavailable else "ok", "unavailable": unavailable}
 
     @app.get("/")
     async def root():

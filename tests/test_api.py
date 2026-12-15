@@ -138,7 +138,7 @@ def test_predict_openapi_status_codes(client):
     assert response.status_code == 200
 
     responses = response.json()["paths"]["/predict"]["post"]["responses"]
-    assert set(responses) == {"200", "400", "500"}
+    assert set(responses) == {"200", "400", "500", "503"}
 
 
 

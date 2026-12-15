@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import random
+from time import perf_counter
 from asyncio import sleep as model_sleep
 from collections.abc import Callable
 from contextlib import AbstractAsyncContextManager
@@ -13,7 +15,11 @@ from repositories.moderation import ModerationRepository
 from repositories.moderation_tasks import ModerationTaskRepository
 from repositories.outbox import OutboxRepository
 from repositories.predictions import PredictionRepository
-from settings import MODERATION_TOPIC
+from observability.metrics import MODEL_DURATION, MODEL_IN_FLIGHT, MODEL_PREDICTIONS
+from settings import (
+    MODERATION_TOPIC, MODEL_DELAY_MIN_S, MODEL_DELAY_MAX_S,
+    MODEL_FAILURE_RATE, MODEL_TIMEOUT_S,
+)
 from storages.predictions import PredictionCache
 
 if TYPE_CHECKING:
@@ -25,6 +31,14 @@ class ItemNotFoundError(Exception):
 
 
 class TaskNotFoundError(Exception):
+    pass
+
+
+class ModelError(RuntimeError):
+    pass
+
+
+class ModelTimeoutError(TimeoutError):
     pass
 
 
@@ -48,8 +62,26 @@ class ModerationService:
         return ad.images_qty < min_images
 
     async def predict_with_delay(self, ad: PredictionData) -> bool:
-        await model_sleep(random.uniform(0.1, 6.0))
-        return self.predict(ad)
+        started = perf_counter()
+        MODEL_IN_FLIGHT.inc()
+        try:
+            async with asyncio.timeout(MODEL_TIMEOUT_S):
+                await model_sleep(random.uniform(MODEL_DELAY_MIN_S, MODEL_DELAY_MAX_S))
+                if random.random() < MODEL_FAILURE_RATE:
+                    raise ModelError("Model failed")
+                result = self.predict(ad)
+        except TimeoutError as error:
+            MODEL_PREDICTIONS.labels("timeout").inc()
+            raise ModelTimeoutError("Model timeout") from error
+        except Exception:
+            MODEL_PREDICTIONS.labels("error").inc()
+            raise
+        else:
+            MODEL_PREDICTIONS.labels("violation" if result else "ok").inc()
+            return result
+        finally:
+            MODEL_DURATION.observe(perf_counter() - started)
+            MODEL_IN_FLIGHT.dec()
 
     async def simple_predict(self, item_id: int) -> bool:
         result = await self.predictions.get_item(item_id, self.predict_with_delay)
@@ -57,8 +89,9 @@ class ModerationService:
             raise ItemNotFoundError
         return result
 
-    async def predict_item(self, conn: Connection, item_id: int) -> bool:
-        ad = await ItemRepository(conn).get_for_prediction(item_id)
+    async def predict_item(self, item_id: int) -> bool:
+        async with self._connection_factory() as conn:
+            ad = await ItemRepository(conn).get_for_prediction(item_id)
         if ad is None:
             raise ItemNotFoundError
 

@@ -24,7 +24,7 @@ class PredictionCache:
 
             self._client = Redis.from_url(
                 self.url, decode_responses=True,
-                socket_connect_timeout=1, socket_timeout=1,
+                socket_connect_timeout=0.15, socket_timeout=0.15,
             )
         return self._client
 
@@ -52,6 +52,9 @@ class PredictionCache:
     async def delete(self, *keys: str) -> None:
         if keys:
             await self._call("delete", *(self.key(key) for key in keys))
+
+    async def ping(self) -> bool:
+        return await self._call("ping")
 
     async def close(self) -> None:
         if self._client is not None:

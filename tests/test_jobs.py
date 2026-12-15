@@ -189,12 +189,12 @@ def test_monitor_does_not_overlap(monkeypatch, monitor_paths):
 @pytest.mark.asyncio
 async def test_worker_skips_registered_event(fake_database, event):
     database, conn = fake_database
-    conn.fetchval.return_value = None
+    conn.fetchval.return_value = True
     service = AsyncMock()
 
     assert await worker.handle_event(database, service, event) is False
 
-    assert "ON CONFLICT DO NOTHING RETURNING event_id" in conn.fetchval.await_args.args[0]
+    assert "SELECT EXISTS" in conn.fetchval.await_args.args[0]
     conn.fetchrow.assert_not_awaited()
     service.predict_item.assert_not_awaited()
     conn.execute.assert_not_awaited()
@@ -203,14 +203,15 @@ async def test_worker_skips_registered_event(fake_database, event):
 @pytest.mark.asyncio
 async def test_worker_saves_prediction(fake_database, event):
     database, conn = fake_database
-    conn.fetchval.return_value = event.event_id
+    conn.fetchval.side_effect = [False, event.event_id]
     conn.fetchrow.return_value = {"item_id": event.item_id, "status": "pending"}
     service = AsyncMock()
     service.predict_item.return_value = False
 
     assert await worker.handle_event(database, service, event) is True
 
-    service.predict_item.assert_awaited_once_with(conn, event.item_id)
+    service.predict_item.assert_awaited_once_with(event.item_id)
+    assert "ON CONFLICT DO NOTHING RETURNING event_id" in conn.fetchval.await_args.args[0]
     assert "status = 'completed'" in conn.execute.await_args.args[0]
     assert conn.execute.await_args.args[1:] == (event.task_id, False)
     service.cache.delete.assert_awaited_once_with(f"task:{event.task_id}")

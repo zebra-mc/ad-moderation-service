@@ -1,0 +1,31 @@
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="api",method="GET",path="/simple_predict",status="200"}'
+        values: '0+80x65'
+      - series: 'http_requests_total{job="api",method="GET",path="/simple_predict",status="503"}'
+        values: '0+20x65'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: SimplePredictErrorBudgetBurn
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+            exp_annotations:
+              summary: Simple predict availability budget is burning too fast
+              description: The 1h and 5m burn rates are both above 14.4.
+  - interval: 1m
+    input_series:
+      - series: 'http_requests_total{job="api",method="GET",path="/simple_predict",status="200"}'
+        values: '0+100x60 6080+80x4'
+      - series: 'http_requests_total{job="api",method="GET",path="/simple_predict",status="503"}'
+        values: '0+0x60 20+20x4'
+    alert_rule_test:
+      - eval_time: 65m
+        alertname: SimplePredictErrorBudgetBurn
+        exp_alerts: []

@@ -2,9 +2,13 @@ import asyncio
 import logging
 import os
 
+from prometheus_client import start_http_server
+
 from database import DEFAULT_DATABASE_URL, Database
 from jobs.kafka import get_producer
+from observability.metrics import OUTBOX_OLDEST, OUTBOX_UNPUBLISHED
 from repositories.outbox import OutboxRepository
+from settings import RELAY_METRICS_PORT
 
 logger = logging.getLogger(__name__)
 BATCH_SIZE = 100
@@ -27,8 +31,34 @@ async def publish_batch(database: Database, producer, limit: int = BATCH_SIZE) -
             return len(rows)
 
 
+async def update_outbox_metrics(database: Database) -> None:
+    async with database.get_connection() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT count(*) AS count,
+                COALESCE(EXTRACT(EPOCH FROM now() - min(created_at)), 0)::float8 AS age
+            FROM outbox WHERE published_at IS NULL
+            """,
+        )
+    OUTBOX_UNPUBLISHED.set(row["count"])
+    OUTBOX_OLDEST.set(row["age"])
+
+
+async def monitor_outbox(database: Database) -> None:
+    # Независимо от отправки в Kafka, в том числе когда брокер недоступен.
+    while True:
+        try:
+            await update_outbox_metrics(database)
+        except Exception:
+            logger.warning("Could not update outbox metrics", exc_info=True)
+            OUTBOX_UNPUBLISHED.set(float("nan"))
+            OUTBOX_OLDEST.set(float("nan"))
+        await asyncio.sleep(POLL_INTERVAL)
+
+
 async def main() -> None:
     database = Database(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
+    monitor = asyncio.create_task(monitor_outbox(database))
     try:
         while True:
             try:
@@ -44,11 +74,16 @@ async def main() -> None:
                 logger.exception("Relay error, reconnecting")
                 await asyncio.sleep(RECONNECT_INTERVAL)
     finally:
-        await database.close()
+        monitor.cancel()
+        try:
+            await asyncio.gather(monitor, return_exceptions=True)
+        finally:
+            await database.close()
 
 
 if __name__ == "__main__":
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    start_http_server(RELAY_METRICS_PORT)
     try:
         asyncio.run(main())
     except KeyboardInterrupt:

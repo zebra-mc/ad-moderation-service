@@ -1,1 +1,1 @@
-conn: 'dbname=hw user=postgres host=localhost port=5435 password=postgres'
+conn: 'dbname=hw user=postgres host=127.0.0.1 port=5435 password=postgres'

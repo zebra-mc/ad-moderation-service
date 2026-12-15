@@ -48,7 +48,7 @@ async def test_pool_created_once_for_concurrent_requests(fake_pool):
     try:
         await asyncio.gather(query(), query(), query())
         fake_pool.create.assert_awaited_once_with(
-            dsn=TEST_DSN, min_size=1, max_size=10, timeout=5, command_timeout=10,
+            dsn=TEST_DSN, min_size=1, max_size=10, timeout=1.0, command_timeout=10,
         )
         assert fake_pool.pool.acquire.call_count == 3
         assert fake_pool.release.call_count == 3
@@ -117,8 +117,8 @@ def test_app_lifespan_reuses_and_closes_pool(fake_pool, valid_ad, monkeypatch, m
 
         fake_pool.create.assert_awaited_once()
         assert fake_pool.create.await_args.kwargs["dsn"] == TEST_DSN
-        assert fake_pool.conn.fetchrow.await_count == 2
-        assert fake_pool.release.call_count == 2
+        assert fake_pool.conn.fetchrow.await_count == 4
+        assert fake_pool.release.call_count == 4
         fake_pool.pool.close.assert_not_awaited()
 
     fake_pool.pool.close.assert_awaited_once()

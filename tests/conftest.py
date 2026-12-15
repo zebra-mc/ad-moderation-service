@@ -58,6 +58,10 @@ def audit_file(tmp_path, monkeypatch):
 def no_model_delay(monkeypatch):
     delay = AsyncMock()
     monkeypatch.setattr(moderation, "model_sleep", delay)
+    monkeypatch.setattr(moderation, "MODEL_DELAY_MIN_S", 0.1)
+    monkeypatch.setattr(moderation, "MODEL_DELAY_MAX_S", 6.0)
+    monkeypatch.setattr(moderation, "MODEL_FAILURE_RATE", 0.0)
+    monkeypatch.setattr(moderation, "MODEL_TIMEOUT_S", 3.0)
     return delay
 
 
@@ -68,7 +72,7 @@ def mock_cache():
     return cache
 
 
-DEFAULT_TEST_DATABASE_URL = "postgresql://postgres:postgres@localhost:5436/hw_test"
+DEFAULT_TEST_DATABASE_URL = "postgresql://postgres:postgres@127.0.0.1:5436/hw_test"
 
 
 @pytest_asyncio.fixture

@@ -1,0 +1,17 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+rule_files:
+  - alerts.yml
+
+scrape_configs:
+  - job_name: api
+    static_configs:
+      - targets: ['host.docker.internal:8000']
+  - job_name: worker
+    static_configs:
+      - targets: ['host.docker.internal:8001']
+  - job_name: relay
+    static_configs:
+      - targets: ['host.docker.internal:8002']

@@ -7,6 +7,7 @@ from uuid import UUID, uuid4
 
 import pytest
 import pytest_asyncio
+from prometheus_client import REGISTRY
 
 from jobs import moderation_monitor as monitor
 from jobs import moderation_worker as worker
@@ -233,8 +234,10 @@ async def test_worker_retries_then_completes(db_connection, async_client, task, 
     predict = AsyncMock(side_effect=[TimeoutError("model timeout"), OSError("db unavailable"), False])
     monkeypatch.setattr(deps.service, "predict_item", predict)
 
+    before = REGISTRY.get_sample_value("moderation_retries_total")
     await consume(deps, task)
 
+    assert REGISTRY.get_sample_value("moderation_retries_total") - before == 2
     assert predict.await_count == 3
     assert deps.sleep.await_count == 2
     deps.producer.send_and_wait.assert_not_awaited()
@@ -284,8 +287,14 @@ async def test_worker_exhausted_retries(db_connection, async_client, task, worke
     predict = AsyncMock(side_effect=worker.TemporaryModerationError("model timeout"))
     monkeypatch.setattr(deps.service, "predict_item", predict)
 
+    retries = REGISTRY.get_sample_value("moderation_retries_total")
+    dlq = REGISTRY.get_sample_value("moderation_dlq_total")
+    e2e = REGISTRY.get_sample_value("moderation_task_e2e_seconds_count")
     await consume(deps, task)
 
+    assert REGISTRY.get_sample_value("moderation_retries_total") - retries == 2
+    assert REGISTRY.get_sample_value("moderation_dlq_total") - dlq == 1
+    assert REGISTRY.get_sample_value("moderation_task_e2e_seconds_count") - e2e == 1
     assert predict.await_count == 3
     assert deps.sleep.await_count == 2
     assert_commit(deps, task)
