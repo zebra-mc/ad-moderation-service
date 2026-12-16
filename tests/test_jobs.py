@@ -115,14 +115,14 @@ def fake_database():
 @pytest.mark.asyncio
 async def test_relay_sends_json_and_marks(fake_database):
     database, conn = fake_database
-    conn.fetch.return_value = [{"id": 1, "topic": MODERATION_TOPIC, "key": "2", "payload": '{"task_id":1}'}]
+    conn.fetch.return_value = [{"id": 1, "topic": MODERATION_TOPIC, "key": "2", "payload": '{"task_id":1}', "event_id": uuid4(), "trace_id": "trace-test"}]
     producer = AsyncMock()
 
     assert await publish_batch(database, producer) == 1
 
     assert "FOR UPDATE SKIP LOCKED" in conn.fetch.await_args.args[0]
     assert "published_at IS NULL" in conn.fetch.await_args.args[0]
-    producer.send_and_wait.assert_awaited_once_with(MODERATION_TOPIC, key=b"2", value=b'{"task_id":1}')
+    producer.send_and_wait.assert_awaited_once_with(MODERATION_TOPIC, key=b"2", value=b'{"task_id":1}', headers=[("trace_id", b"trace-test")])
     assert conn.execute.await_args.args[1] == 1
     assert "published_at = now()" in conn.execute.await_args.args[0]
 
@@ -130,7 +130,7 @@ async def test_relay_sends_json_and_marks(fake_database):
 @pytest.mark.asyncio
 async def test_relay_does_not_mark_on_send_error(fake_database):
     database, conn = fake_database
-    conn.fetch.return_value = [{"id": 1, "topic": MODERATION_TOPIC, "key": "2", "payload": "{}"}]
+    conn.fetch.return_value = [{"id": 1, "topic": MODERATION_TOPIC, "key": "2", "payload": "{}", "event_id": uuid4(), "trace_id": "trace-test"}]
     producer = AsyncMock()
     producer.send_and_wait.side_effect = RuntimeError("broker unavailable")
 

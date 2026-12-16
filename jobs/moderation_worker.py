@@ -14,6 +14,7 @@ from prometheus_client import start_http_server
 from database import DEFAULT_DATABASE_URL, Database
 from jobs.kafka import get_consumer, get_producer
 from observability.metrics import MODERATION_DLQ, MODERATION_E2E, MODERATION_MESSAGES, MODERATION_RETRIES
+from observability.tracing import configure_logging, message_trace_id, trace_context, trace_headers
 from repositories.moderation import ModerationRepository
 from repositories.moderation_tasks import ModerationTaskRepository
 from schemas.moderation import ModerationEvent
@@ -158,9 +159,10 @@ async def send_to_dlq(producer, msg, original, error, attempts: int) -> None:
     }
     await producer.send_and_wait(
         MODERATION_DLQ_TOPIC, key=msg.key,
-        value=json.dumps(record, ensure_ascii=True).encode("utf-8"),
+        value=json.dumps(record, ensure_ascii=True).encode("utf-8"), headers=trace_headers(),
     )
     MODERATION_DLQ.inc()
+    logger.info("Message %s:%s sent to DLQ", msg.partition, msg.offset)
 
 
 def get_message_ids(original) -> tuple[UUID | None, int | None]:
@@ -234,9 +236,15 @@ async def process_message(database: Database, service: ModerationService, produc
 async def consume_message(database: Database, service: ModerationService, producer, consumer, msg) -> None:
     from aiokafka import TopicPartition
 
-    await process_message(database, service, producer, msg)
-    # Коммитим только offset обработанной партиции, а не позицию всего consumer.
-    await consumer.commit({TopicPartition(msg.topic, msg.partition): msg.offset + 1})
+    with trace_context(message_trace_id(msg)):
+        try:
+            await process_message(database, service, producer, msg)
+            # Коммитим только offset обработанной партиции, а не позицию всего consumer.
+            await consumer.commit({TopicPartition(msg.topic, msg.partition): msg.offset + 1})
+            logger.info("Committed %s:%s offset %s", msg.topic, msg.partition, msg.offset + 1)
+        except Exception:
+            logger.exception("Could not process or commit message")
+            raise
 
 
 async def consume_until_stopped(database, service, producer, consumer, stop: asyncio.Event) -> None:
@@ -300,6 +308,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    configure_logging("worker")
     start_http_server(WORKER_METRICS_PORT)
     raise SystemExit(asyncio.run(main()))

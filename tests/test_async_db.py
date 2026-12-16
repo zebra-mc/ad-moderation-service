@@ -42,17 +42,20 @@ async def moderation_ad(db_connection, create_ad):
 @pytest_asyncio.fixture
 async def task(async_client, moderation_ad, db_connection):
     item_id = moderation_ad["item_id"]
-    response = await async_client.post("/async_predict", json={"item_id": item_id})
+    trace = str(uuid4())
+    response = await async_client.post("/async_predict", json={"item_id": item_id}, headers={"X-Request-ID": trace})
     assert response.status_code == 202, response.text
+    assert response.headers["X-Request-ID"] == trace
     task_id = response.json()["task_id"]
     row = await db_connection.fetchrow(
-        "SELECT event_id, payload, topic, key, published_at FROM outbox WHERE key = $1 AND topic = $2",
+        "SELECT event_id, payload, topic, key, published_at, trace_id FROM outbox WHERE key = $1 AND topic = $2",
         str(item_id), MODERATION_TOPIC,
     )
+    assert row["trace_id"] == trace
     payload = json.loads(row["payload"])
     msg = SimpleNamespace(
         topic=row["topic"], key=row["key"].encode(), value=row["payload"].encode(),
-        partition=1, offset=8,
+        partition=1, offset=8, headers=[("trace_id", trace.encode())],
     )
     return SimpleNamespace(id=task_id, item_id=item_id, row=row, payload=payload, msg=msg)
 
@@ -156,6 +159,7 @@ async def test_relay_publishes_only_pending(isolated_database, db_connection, re
     for call, event_id, key in zip(producer.send_and_wait.await_args_list, relay_events, [b"1", b"2"]):
         assert call.args == (MODERATION_TOPIC,)
         assert call.kwargs["key"] == key
+        assert call.kwargs["headers"] == [("trace_id", str(event_id).encode())]
         assert json.loads(call.kwargs["value"]) == {"event_id": str(event_id)}
     assert await db_connection.fetchval("SELECT count(*) FROM outbox WHERE published_at IS NULL") == 0
     assert await db_connection.fetchval(
@@ -357,9 +361,9 @@ async def test_monitor_metrics(isolated_database, db_connection):
     )
     await db_connection.execute(
         """
-        INSERT INTO outbox (event_id, topic, key, payload, created_at, published_at)
-        VALUES ($1, $3, '1', '{}', now() - interval '3 minutes', NULL),
-               ($2, $3, '2', '{}', now() - interval '1 hour', now())
+        INSERT INTO outbox (event_id, topic, key, payload, trace_id, created_at, published_at)
+        VALUES ($1, $3, '1', '{}', $1::uuid::text, now() - interval '3 minutes', NULL),
+               ($2, $3, '2', '{}', $2::uuid::text, now() - interval '1 hour', now())
         """,
         uuid4(), uuid4(), MODERATION_TOPIC,
     )
@@ -392,3 +396,42 @@ async def test_worker_does_not_commit_if_cache_invalidation_fails(
     await consume(deps, task)
     assert_commit(deps, task)
     assert (await get_result(async_client, task.id))["status"] == "completed"
+
+
+async def test_trace_through_real_outbox_and_worker(
+    async_client, db_connection, task, worker_dependencies, monkeypatch,
+):
+    from observability.tracing import trace_id
+
+    deps = worker_dependencies
+    # Изолируем выборку relay, но событие и результат задачи настоящие.
+    await db_connection.execute("CREATE TEMP TABLE outbox (LIKE public.outbox INCLUDING ALL)")
+    try:
+        await db_connection.execute(
+            "INSERT INTO pg_temp.outbox SELECT * FROM public.outbox WHERE event_id = $1",
+            task.row["event_id"],
+        )
+
+        @asynccontextmanager
+        async def connection():
+            yield db_connection
+
+        relay_db = SimpleNamespace(get_connection=connection)
+        assert await publish_batch(relay_db, deps.producer) == 1
+        message = deps.producer.send_and_wait.await_args.kwargs
+        assert message["headers"] == [("trace_id", task.row["trace_id"].encode())]
+        assert message["value"] == task.msg.value
+        task.msg.headers = message["headers"]
+        original = deps.service.predict_item
+
+        async def predict(item_id):
+            assert trace_id.get() == task.row["trace_id"]
+            return await original(item_id)
+
+        monkeypatch.setattr(deps.service, "predict_item", predict)
+        await consume(deps, task)
+        assert_commit(deps, task)
+        assert trace_id.get() is None
+        assert (await get_result(async_client, task.id))["status"] == "completed"
+    finally:
+        await db_connection.execute("DROP TABLE pg_temp.outbox")

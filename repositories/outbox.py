@@ -4,6 +4,8 @@ import json
 from typing import TYPE_CHECKING
 from uuid import UUID
 
+from observability.tracing import trace_id
+
 if TYPE_CHECKING:
     from asyncpg import Connection
 
@@ -15,16 +17,16 @@ class OutboxRepository:
     async def insert(self, event_id: UUID, topic: str, key: str, payload: dict) -> None:
         await self.conn.execute(
             """
-            INSERT INTO outbox (event_id, topic, key, payload)
-            VALUES ($1, $2, $3, $4::jsonb)
+            INSERT INTO outbox (event_id, topic, key, payload, trace_id)
+            VALUES ($1, $2, $3, $4::jsonb, $5)
             """,
-            event_id, topic, key, json.dumps(payload, ensure_ascii=False),
+            event_id, topic, key, json.dumps(payload, ensure_ascii=False), trace_id.get() or str(event_id),
         )
 
     async def select_unpublished_for_update(self, limit: int):
         return await self.conn.fetch(
             """
-            SELECT id, topic, key, payload
+            SELECT id, event_id, topic, key, payload, trace_id
             FROM outbox
             WHERE published_at IS NULL
             ORDER BY id

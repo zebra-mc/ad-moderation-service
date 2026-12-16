@@ -22,6 +22,13 @@ if not 0 <= MODEL_FAILURE_RATE <= 1:
     raise ValueError("MODEL_FAILURE_RATE must be between 0 and 1")
 if not math.isfinite(MODEL_TIMEOUT_S) or MODEL_TIMEOUT_S <= 0:
     raise ValueError("MODEL_TIMEOUT_S must be positive")
+# 0 отключает bulkhead для сравнения с исходным поведением.
+MODEL_MAX_CONCURRENCY = int(os.getenv("MODEL_MAX_CONCURRENCY", "8"))
+MODEL_QUEUE_TIMEOUT_S = float(os.getenv("MODEL_QUEUE_TIMEOUT_S", "0.05"))
+if MODEL_MAX_CONCURRENCY < 0:
+    raise ValueError("MODEL_MAX_CONCURRENCY must be non-negative")
+if not math.isfinite(MODEL_QUEUE_TIMEOUT_S) or MODEL_QUEUE_TIMEOUT_S <= 0:
+    raise ValueError("MODEL_QUEUE_TIMEOUT_S must be positive")
 DB_ACQUIRE_TIMEOUT_S = 0.5
 DB_CONNECT_TIMEOUT_S = 1.0
 WORKER_METRICS_PORT = int(os.getenv("WORKER_METRICS_PORT", "8001"))

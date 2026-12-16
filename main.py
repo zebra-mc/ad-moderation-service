@@ -10,10 +10,11 @@ from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
 from database import DEFAULT_DATABASE_URL, Database, DatabaseUnavailableError
-from observability.metrics import MetricsMiddleware
+from observability.metrics import MODEL_CONCURRENCY_LIMIT, MetricsMiddleware
+from observability.tracing import TraceMiddleware, trace_context
 from repositories.moderation import ModerationRepository
 from routers.moderation import router as moderation_router
-from services.moderation import ModelError, ModelTimeoutError, ModerationService
+from services.moderation import ModelError, ModelRejectedError, ModelTimeoutError, ModerationService
 from settings import REDIS_URL
 from storages.predictions import PredictionCache
 
@@ -32,8 +33,11 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 
 async def unhandled_exception_handler(request: Request, exc: Exception):
-    logger.exception("Unhandled error while processing %s", request.url.path)
+    value = getattr(request.state, "trace_id", None)
+    with trace_context(value):
+        logger.exception("Unhandled error while processing %s", request.url.path)
     return JSONResponse(
+        headers={"X-Request-ID": value} if value else None,
         status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
         content={"detail": "Internal Server Error"},
     )
@@ -56,6 +60,7 @@ def create_app(
         app.state.moderation_service = ModerationService(
             ModerationRepository(), database.get_connection, prediction_cache,
         )
+        MODEL_CONCURRENCY_LIMIT.set(app.state.moderation_service.model_max_concurrency)
         try:
             yield
         finally:
@@ -67,9 +72,14 @@ def create_app(
 
     app = FastAPI(title="Ad moderation service", lifespan=lifespan)
     app.add_middleware(MetricsMiddleware)
+    app.add_middleware(TraceMiddleware)
     app.include_router(moderation_router)
     app.add_exception_handler(RequestValidationError, validation_exception_handler)
     app.add_exception_handler(Exception, unhandled_exception_handler)
+
+    @app.exception_handler(ModelRejectedError)
+    async def model_rejected(request: Request, exc: ModelRejectedError):
+        return JSONResponse(status_code=503, content={"detail": str(exc)}, headers={"Retry-After": "1"})
 
     @app.exception_handler(ModelTimeoutError)
     async def model_timeout(request: Request, exc: ModelTimeoutError):

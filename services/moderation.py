@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import random
 from time import perf_counter
 from asyncio import sleep as model_sleep
@@ -15,15 +16,18 @@ from repositories.moderation import ModerationRepository
 from repositories.moderation_tasks import ModerationTaskRepository
 from repositories.outbox import OutboxRepository
 from repositories.predictions import PredictionRepository
-from observability.metrics import MODEL_DURATION, MODEL_IN_FLIGHT, MODEL_PREDICTIONS
+from observability.metrics import MODEL_DURATION, MODEL_IN_FLIGHT, MODEL_PREDICTIONS, MODEL_REJECTED
 from settings import (
     MODERATION_TOPIC, MODEL_DELAY_MIN_S, MODEL_DELAY_MAX_S,
-    MODEL_FAILURE_RATE, MODEL_TIMEOUT_S,
+    MODEL_FAILURE_RATE, MODEL_TIMEOUT_S, MODEL_MAX_CONCURRENCY, MODEL_QUEUE_TIMEOUT_S,
 )
 from storages.predictions import PredictionCache
 
 if TYPE_CHECKING:
     from asyncpg import Connection
+
+
+logger = logging.getLogger(__name__)
 
 
 class ItemNotFoundError(Exception):
@@ -42,6 +46,10 @@ class ModelTimeoutError(TimeoutError):
     pass
 
 
+class ModelRejectedError(Exception):
+    pass
+
+
 class ModerationService:
     def __init__(
         self,
@@ -53,6 +61,8 @@ class ModerationService:
         self._connection_factory = connection_factory
         self.cache = cache
         self.predictions = PredictionRepository(connection_factory, cache)
+        self.model_max_concurrency = MODEL_MAX_CONCURRENCY
+        self._model_slots = asyncio.Semaphore(self.model_max_concurrency) if self.model_max_concurrency else None
 
     def predict(self, ad: PredictionData) -> bool:
         if ad.is_verified_seller:
@@ -62,6 +72,20 @@ class ModerationService:
         return ad.images_qty < min_images
 
     async def predict_with_delay(self, ad: PredictionData) -> bool:
+        if self._model_slots is None:
+            return await self._run_model(ad)
+        try:
+            async with asyncio.timeout(MODEL_QUEUE_TIMEOUT_S):
+                await self._model_slots.acquire()
+        except TimeoutError as error:
+            MODEL_REJECTED.inc()
+            raise ModelRejectedError("Model busy. Try again later.") from error
+        try:
+            return await self._run_model(ad)
+        finally:
+            self._model_slots.release()
+
+    async def _run_model(self, ad: PredictionData) -> bool:
         started = perf_counter()
         MODEL_IN_FLIGHT.inc()
         try:
@@ -95,7 +119,8 @@ class ModerationService:
         if ad is None:
             raise ItemNotFoundError
 
-        return await self.predict_with_delay(ad)
+        # Воркер обрабатывает сообщения последовательно и не использует bulkhead API.
+        return await self._run_model(ad)
 
     async def async_predict(self, item_id: int) -> int:
         async with self._connection_factory() as conn:
@@ -118,7 +143,8 @@ class ModerationService:
                         "created_at": task["created_at"].isoformat(),
                     },
                 )
-                return task["id"]
+        logger.info("Task %s created, event %s", task["id"], event_id)
+        return task["id"]
 
     async def moderation_result(self, task_id: int) -> dict:
         task = await self.predictions.get_task(task_id)

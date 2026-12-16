@@ -221,13 +221,13 @@ def test_pool_timeout_returns_503(mock_cache, monkeypatch):
 @pytest.mark.asyncio
 async def test_no_connection_during_model(fake_connection, mock_cache, valid_ad, monkeypatch):
     service = ModerationService(ModerationRepository(), fake_connection.factory, mock_cache)
-    original = service.predict_with_delay
+    original = service._run_model
 
     async def predict(ad):
         assert fake_connection.state.active == 0
         return await original(ad)
 
-    monkeypatch.setattr(service, "predict_with_delay", predict)
+    monkeypatch.setattr(service, "_run_model", predict)
     assert await service.simple_predict(valid_ad["item_id"]) is False
     assert await service.predict_item(valid_ad["item_id"]) is False
 

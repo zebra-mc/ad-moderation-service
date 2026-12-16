@@ -62,6 +62,8 @@ def no_model_delay(monkeypatch):
     monkeypatch.setattr(moderation, "MODEL_DELAY_MAX_S", 6.0)
     monkeypatch.setattr(moderation, "MODEL_FAILURE_RATE", 0.0)
     monkeypatch.setattr(moderation, "MODEL_TIMEOUT_S", 3.0)
+    monkeypatch.setattr(moderation, "MODEL_MAX_CONCURRENCY", 0)
+    monkeypatch.setattr(moderation, "MODEL_QUEUE_TIMEOUT_S", 0.05)
     return delay
 
 

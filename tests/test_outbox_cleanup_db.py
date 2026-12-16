@@ -21,11 +21,11 @@ async def cleanup_data(db_connection):
         ids = [uuid4() for _ in range(4)]
         await conn.execute(
             """
-            INSERT INTO outbox (event_id, topic, key, payload, created_at, published_at)
-            VALUES ($1, $5, '1', '{}', now() - interval '2 days', now() - interval '25 hours'),
-                   ($2, $5, '2', '{}', now() - interval '2 days', now() - interval '24 hours'),
-                   ($3, $5, '3', '{}', now() - interval '2 days', now() - interval '1 hour'),
-                   ($4, $5, '4', '{}', now() - interval '2 days', NULL)
+            INSERT INTO outbox (event_id, topic, key, payload, trace_id, created_at, published_at)
+            VALUES ($1, $5, '1', '{}', $1::uuid::text, now() - interval '2 days', now() - interval '25 hours'),
+                   ($2, $5, '2', '{}', $2::uuid::text, now() - interval '2 days', now() - interval '24 hours'),
+                   ($3, $5, '3', '{}', $3::uuid::text, now() - interval '2 days', now() - interval '1 hour'),
+                   ($4, $5, '4', '{}', $4::uuid::text, now() - interval '2 days', NULL)
             """,
             *ids, MODERATION_TOPIC,
         )
