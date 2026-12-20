@@ -1,5 +1,5 @@
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
@@ -222,6 +222,31 @@ def test_health_checks(db_ok, redis_ok, code, state, unavailable, fake_connectio
         assert sample("http_in_flight_requests") == active
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("query_fails", [False, True])
+async def test_db_pool_in_use_counts_connection_until_release(monkeypatch, query_fails):
+    before = sample("db_pool_in_use")
+    during_release = []
+
+    @asynccontextmanager
+    async def acquire(timeout):
+        try:
+            yield object()
+        finally:
+            during_release.append(sample("db_pool_in_use"))
+
+    db = Database("test")
+    monkeypatch.setattr(db, "_get_pool", AsyncMock(return_value=SimpleNamespace(acquire=acquire)))
+    with pytest.raises(RuntimeError, match="query failed") if query_fails else nullcontext():
+        async with db.get_connection():
+            assert sample("db_pool_in_use") - before == 1
+            if query_fails:
+                raise RuntimeError("query failed")
+
+    assert during_release == [before + 1]
+    assert sample("db_pool_in_use") == before
+
+
 def test_pool_timeout_returns_503(mock_cache, monkeypatch):
     @asynccontextmanager
     async def acquire(timeout):
@@ -232,7 +257,9 @@ def test_pool_timeout_returns_503(mock_cache, monkeypatch):
     pool = SimpleNamespace(acquire=acquire, close=AsyncMock())
     monkeypatch.setattr(Database, "_get_pool", AsyncMock(return_value=pool))
     with TestClient(create_app(cache=mock_cache)) as client:
+        before = sample("db_pool_in_use")
         assert client.get("/simple_predict?item_id=1").status_code == 503
+        assert sample("db_pool_in_use") == before
 
 
 @pytest.mark.asyncio

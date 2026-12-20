@@ -47,25 +47,29 @@ class Database:
 
     @asynccontextmanager
     async def get_connection(self) -> AsyncIterator[Connection]:
-        async with AsyncExitStack() as stack:
-            started = perf_counter()
-            try:
-                async with asyncio.timeout(DB_CONNECT_TIMEOUT_S):
-                    pool = await self._get_pool()
-                    conn = await stack.enter_async_context(pool.acquire(timeout=DB_ACQUIRE_TIMEOUT_S))
-            except (TimeoutError, OSError) as error:
-                raise DatabaseUnavailableError(str(error) or "Database connection timeout") from error
-            except Exception as error:
-                sqlstate = getattr(error, "sqlstate", "") or ""
-                if sqlstate.startswith(("08", "53")) or sqlstate in {"57P01", "57P02", "57P03"}:
-                    raise DatabaseUnavailableError(str(error)) from error
-                raise
-            finally:
-                DB_ACQUIRE_DURATION.observe(perf_counter() - started)
-            DB_IN_USE.inc()
-            try:
+        acquired = False
+        try:
+            async with AsyncExitStack() as stack:
+                started = perf_counter()
+                try:
+                    async with asyncio.timeout(DB_CONNECT_TIMEOUT_S):
+                        pool = await self._get_pool()
+                        conn = await stack.enter_async_context(pool.acquire(timeout=DB_ACQUIRE_TIMEOUT_S))
+                except (TimeoutError, OSError) as error:
+                    raise DatabaseUnavailableError(str(error) or "Database connection timeout") from error
+                except Exception as error:
+                    sqlstate = getattr(error, "sqlstate", "") or ""
+                    if sqlstate.startswith(("08", "53")) or sqlstate in {"57P01", "57P02", "57P03"}:
+                        raise DatabaseUnavailableError(str(error)) from error
+                    raise
+                finally:
+                    DB_ACQUIRE_DURATION.observe(perf_counter() - started)
+                DB_IN_USE.inc()
+                acquired = True
                 yield conn
-            finally:
+        finally:
+            # AsyncExitStack сначала возвращает соединение в пул.
+            if acquired:
                 DB_IN_USE.dec()
 
     async def close(self) -> None:
