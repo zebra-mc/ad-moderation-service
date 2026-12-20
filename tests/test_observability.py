@@ -44,6 +44,19 @@ def test_route_template_and_unmatched(mock_cache):
         assert sample("http_requests_total", **labels) - before == 1
 
 
+@pytest.mark.parametrize("path", ["/docs", "/redoc", "/openapi.json", "/docs/oauth2-redirect"])
+def test_docs_have_their_own_route_label(mock_cache, path):
+    with TestClient(create_app(cache=mock_cache)) as client:
+        labels = dict(method="GET", path=path)
+        before = sample("http_requests_total", **labels, status="200")
+        duration = sample("http_request_duration_seconds_count", **labels)
+        unmatched = sample("http_requests_total", method="GET", path="unmatched", status="200")
+        assert client.get(path).status_code == 200
+        assert sample("http_requests_total", **labels, status="200") - before == 1
+        assert sample("http_request_duration_seconds_count", **labels) - duration == 1
+        assert sample("http_requests_total", method="GET", path="unmatched", status="200") == unmatched
+
+
 def test_failed_handler_is_counted(mock_cache):
     app = create_app(cache=mock_cache)
 

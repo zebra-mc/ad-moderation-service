@@ -2,6 +2,7 @@ from time import perf_counter, process_time
 
 from prometheus_client import REGISTRY, Counter, Gauge, Histogram
 from prometheus_client.core import CounterMetricFamily
+from starlette.routing import Match, Route
 
 # Мелкие бакеты для ответов из Redis, дальше порог SLO 0.5 с,
 # таймаут 3 с и исходная задержка модели до 6 с.
@@ -47,6 +48,20 @@ for status in ("200", "400", "404", "500", "503"):
 HTTP_DURATION.labels("GET", "/simple_predict")
 
 
+def route_template(scope):
+    path = getattr(scope.get("route"), "path", None)
+    if path:
+        return path
+    # Встроенные ручки документации Starlette передают endpoint без route.
+    endpoint = scope.get("endpoint")
+    if endpoint is not None:
+        for route in scope["app"].routes:
+            if isinstance(route, Route) and route.endpoint is endpoint:
+                if route.matches(scope)[0] != Match.NONE:
+                    return route.path
+    return "unmatched"
+
+
 class MetricsMiddleware:
     def __init__(self, app):
         self.app = app
@@ -69,7 +84,7 @@ class MetricsMiddleware:
             recorded = True
             elapsed = perf_counter() - started
             HTTP_IN_FLIGHT.dec()
-            route = getattr(scope.get("route"), "path", None) or "unmatched"
+            route = route_template(scope)
             method = scope["method"]
             # Не заводим отдельные ряды для произвольных HTTP-методов.
             if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}:
