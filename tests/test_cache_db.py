@@ -186,3 +186,37 @@ async def test_close_rolls_back_if_cache_unavailable(async_client, db_connection
     assert await db_connection.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id) is False
     assert await db_connection.fetchval("SELECT status FROM moderation_results WHERE id = $1", task_id) == "pending"
     assert (await redis_cache.get(f"task:{task_id}"))["status"] == "pending"
+
+
+async def test_close_between_select_and_cache_write(async_client, create_ad, redis_cache, monkeypatch):
+    item_id = (await create_ad())["item_id"]
+    params = {"item_id": item_id}
+    save = redis_cache.set
+
+    async def close_then_save(key, value, *, token):
+        response = await asyncio.wait_for(async_client.post("/close", params=params), timeout=2)
+        assert response.status_code == 200
+        await save(key, value, token=token)
+
+    monkeypatch.setattr(redis_cache, "set", close_then_save)
+    response = await async_client.get("/simple_predict", params=params)
+    assert response.status_code == 200
+    assert await redis_cache.get(f"item:{item_id}") is None
+    assert (await async_client.get("/simple_predict", params=params)).status_code == 404
+
+
+async def test_late_pending_does_not_replace_completed(redis_cache):
+    key = "task:7"
+    old = await redis_cache.begin_fill(key)
+    assert old is not None
+    assert await redis_cache.begin_fill(key) is None
+    await redis_cache.delete(key)
+    new = await redis_cache.begin_fill(key)
+    assert new is not None and new != old
+
+    await redis_cache.set(key, {"task_id": 7, "status": "pending"}, token=old)
+    assert await redis_cache.get(key) is None
+    result = {"task_id": 7, "status": "completed", "is_violation": False, "error_message": None}
+    await redis_cache.set(key, result, token=new)
+    assert await redis_cache.get(key) == result
+    assert await redis_cache._get_client().ttl(redis_cache.key(f"fill:{key}")) == -2

@@ -1,11 +1,8 @@
-import logging
-
 from observability.metrics import CACHE_REQUESTS
 from repositories.items import ItemRepository
 from repositories.moderation_tasks import ModerationTaskRepository
 from storages.predictions import CacheUnavailableError, PredictionCache
 
-logger = logging.getLogger(__name__)
 CACHE_ERROR = object()
 
 
@@ -17,17 +14,23 @@ class PredictionRepository:
     async def _get_cached(self, key: str):
         try:
             return await self.cache.get(key)
-        except CacheUnavailableError as error:
-            CACHE_REQUESTS.labels("error").inc()
-            logger.warning("Cache read failed: %s", error)
+        except CacheUnavailableError:
             return CACHE_ERROR
 
-    async def _save_cached(self, key: str, value) -> None:
+    async def _begin_fill(self, key: str) -> str | None:
         try:
-            await self.cache.set(key, value)
-        except CacheUnavailableError as error:
-            CACHE_REQUESTS.labels("error").inc()
-            logger.warning("Cache write failed: %s", error)
+            return await self.cache.begin_fill(key)
+        except CacheUnavailableError:
+            return None
+
+    async def _save_cached(self, key: str, value, token: str | None) -> None:
+        if token is None:
+            return
+        try:
+            await self.cache.set(key, value, token=token)
+        except CacheUnavailableError:
+            # Ошибка уже учтена в PredictionCache, результат можно вернуть клиенту.
+            return
 
     async def get_item(self, item_id: int, predict) -> bool | None:
         key = f"item:{item_id}"
@@ -40,16 +43,18 @@ class PredictionRepository:
 
         async with self.connection_factory() as conn:
             ad = await ItemRepository(conn).get_for_prediction(item_id)
+        token = None
         while ad is not None:
             result = await predict(ad)
-            # Модель не держит соединение. Перед заполнением кэша проверяем,
-            # что исходные данные не изменились, и блокируем их до записи.
+            # Если объявление изменят после SELECT, удаление токена отменит запись.
+            if token is None:
+                token = await self._begin_fill(key)
             async with self.connection_factory() as conn:
                 async with conn.transaction():
                     current = await ItemRepository(conn).get_for_prediction(item_id, for_share=True)
-                    if current == ad:
-                        await self._save_cached(key, result)
-                        return result
+            if current == ad:
+                await self._save_cached(key, result, token)
+                return result
             ad = current
         return None
 
@@ -62,11 +67,12 @@ class PredictionRepository:
         if cached is not CACHE_ERROR:
             CACHE_REQUESTS.labels("miss").inc()
 
+        token = await self._begin_fill(key)
         async with self.connection_factory() as conn:
             async with conn.transaction():
                 task = await ModerationTaskRepository(conn).get(task_id, for_share=True)
-                if task is None:
-                    return None
-                result = dict(task)
-                await self._save_cached(key, result)
-                return result
+        if task is None:
+            return None
+        result = dict(task)
+        await self._save_cached(key, result, token)
+        return result

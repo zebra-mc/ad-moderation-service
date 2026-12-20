@@ -54,7 +54,7 @@ async def test_item_cache_miss(repository, valid_ad, value):
     repo.cache.get.assert_awaited_once_with(f"item:{valid_ad['item_id']}")
     assert conn.fetchrow.await_count == 2
     predict.assert_awaited_once_with(PredictionData(**valid_ad))
-    repo.cache.set.assert_awaited_once_with(f"item:{valid_ad['item_id']}", value)
+    repo.cache.set.assert_awaited_once_with(f"item:{valid_ad['item_id']}", value, token="fill-token")
 
 
 @pytest.fixture(params=[
@@ -85,7 +85,7 @@ async def test_task_cache_miss(repository, result):
     repo.cache.get.assert_awaited_once_with("task:7")
     conn.fetchrow.assert_awaited_once()
     assert conn.fetchrow.await_args.args[1] == 7
-    repo.cache.set.assert_awaited_once_with("task:7", result)
+    repo.cache.set.assert_awaited_once_with("task:7", result, token="fill-token")
 
 
 @pytest.mark.asyncio
@@ -110,7 +110,7 @@ async def test_cache_unavailable_reads_database(repository):
 
     assert await repo.get_task(7) == task
     conn.fetchrow.assert_awaited_once()
-    repo.cache.set.assert_awaited_once_with("task:7", task)
+    repo.cache.set.assert_awaited_once_with("task:7", task, token="fill-token")
 
 
 @pytest.mark.asyncio
@@ -141,7 +141,9 @@ async def test_storage_uses_json_and_ttl():
     await cache.set("task:7", {"task_id": 7})
     assert json.loads(client.set.await_args.args[1]) == {"task_id": 7}
     await cache.delete("item:1", "task:7")
-    client.delete.assert_awaited_once_with("test:item:1", "test:task:7")
+    client.delete.assert_awaited_once_with(
+        "test:item:1", "test:task:7", "test:fill:item:1", "test:fill:task:7",
+    )
     await cache.close()
     client.aclose.assert_awaited_once()
 

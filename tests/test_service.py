@@ -89,7 +89,7 @@ async def test_simple_predict_reads_and_rechecks(
     assert item_id == valid_ad["item_id"]
     assert conn.transaction.call_count == 1
     mock_cache.get.assert_awaited_once_with(f"item:{item_id}")
-    mock_cache.set.assert_awaited_once_with(f"item:{item_id}", expected)
+    mock_cache.set.assert_awaited_once_with(f"item:{item_id}", expected, token="fill-token")
 
 
 @pytest.mark.asyncio

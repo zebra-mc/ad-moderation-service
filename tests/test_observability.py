@@ -132,10 +132,13 @@ def test_model_success_metrics(valid_ad, mock_cache, result, verified, images):
     assert sample("model_predictions_total", result=result) - before == 1
 
 
-@pytest.mark.parametrize("stage", ["get", "set", "both"])
+@pytest.mark.parametrize("stage", ["get", "set", "eval", "both"])
 def test_redis_degrades_and_recovers(valid_ad, fake_connection, stage):
     raw_client = AsyncMock()
     raw_client.get.return_value = None
+    raw_client.set.return_value = True
+    if stage == "eval":
+        raw_client.eval.side_effect = ConnectionError("redis offline")
     if stage in ("get", "both"):
         raw_client.get.side_effect = ConnectionError("redis offline")
     if stage in ("set", "both"):
@@ -152,6 +155,7 @@ def test_redis_degrades_and_recovers(valid_ad, fake_connection, stage):
         assert sample("cache_requests_total", result="error") - before == (2 if stage == "both" else 1)
         raw_client.get.side_effect = None
         raw_client.set.side_effect = None
+        raw_client.eval.side_effect = None
         raw_client.get.return_value = "false"
         service.predictions.connection_factory = Mock(side_effect=AssertionError("cache hit must not read DB"))
         assert client.get("/simple_predict", params={"item_id": valid_ad["item_id"]}).json() is False
@@ -255,7 +259,7 @@ async def test_changed_ad_not_cached(fake_connection, mock_cache, valid_ad):
     changed = valid_ad | {"images_qty": 0}
     fake_connection.conn.fetchrow.side_effect = [valid_ad, changed, changed]
     assert await service.simple_predict(valid_ad["item_id"]) is True
-    mock_cache.set.assert_awaited_once_with(f"item:{valid_ad['item_id']}", True)
+    mock_cache.set.assert_awaited_once_with(f"item:{valid_ad['item_id']}", True, token="fill-token")
 
 
 @pytest.mark.asyncio
@@ -329,3 +333,42 @@ async def test_worker_message_status_metrics(monkeypatch, result, status):
     before = sample("moderation_messages_total", status=status)
     await worker.process_message(None, None, AsyncMock(), msg)
     assert sample("moderation_messages_total", status=status) - before == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["item", "task"])
+async def test_cache_fill_outside_pool(fake_connection, mock_cache, valid_ad, kind):
+    service = ModerationService(ModerationRepository(), fake_connection.factory, mock_cache)
+    active = []
+
+    async def begin(key):
+        active.append(fake_connection.state.active)
+        return "token"
+
+    async def save(key, value, *, token):
+        active.append(fake_connection.state.active)
+        assert token == "token"
+
+    mock_cache.begin_fill.side_effect = begin
+    mock_cache.set.side_effect = save
+    if kind == "item":
+        assert await service.simple_predict(valid_ad["item_id"]) is False
+    else:
+        task = {"task_id": 7, "status": "pending", "is_violation": None, "error_message": None}
+        fake_connection.conn.fetchrow.return_value = task
+        assert await service.moderation_result(7) == task
+    assert active == [0, 0]
+
+
+@pytest.mark.asyncio
+async def test_invalidation_error_counted_once(caplog):
+    from storages.predictions import CacheUnavailableError
+
+    raw = AsyncMock()
+    raw.delete.side_effect = ConnectionError("redis offline")
+    cache = PredictionCache(client=raw)
+    before = sample("cache_requests_total", result="error")
+    with pytest.raises(CacheUnavailableError):
+        await cache.delete("item:1", "task:2")
+    assert sample("cache_requests_total", result="error") - before == 1
+    assert "Redis delete failed" in caplog.text

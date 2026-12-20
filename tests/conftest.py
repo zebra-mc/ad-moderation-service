@@ -71,6 +71,7 @@ def no_model_delay(monkeypatch):
 def mock_cache():
     cache = AsyncMock(spec=PredictionCache)
     cache.get.return_value = None
+    cache.begin_fill.return_value = "fill-token"
     return cache
 
 

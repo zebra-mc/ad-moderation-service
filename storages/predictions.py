@@ -1,11 +1,25 @@
 import json
+import logging
 from typing import Any
+from uuid import uuid4
 
+from observability.metrics import CACHE_REQUESTS
 from settings import CACHE_PREFIX, REDIS_URL
 
-# Пять минут достаточно для повторных запросов и ограничивает время жизни
-# редко используемых записей. При изменении данных ключ удаляем сразу.
+logger = logging.getLogger(__name__)
 CACHE_TTL = 300
+# На время последнего SELECT. Если проверка затянулась, пропускаем запись в кэш.
+FILL_TTL = 5
+
+# Проверка токена и запись должны пройти одной командой, без DEL между ними.
+SAVE_IF_CURRENT = """
+if redis.call('GET', KEYS[2]) ~= ARGV[1] then
+    return 0
+end
+redis.call('SET', KEYS[1], ARGV[2], 'EX', ARGV[3])
+redis.call('DEL', KEYS[2])
+return 1
+"""
 
 
 class CacheUnavailableError(RuntimeError):
@@ -35,6 +49,10 @@ class PredictionCache:
         try:
             return await getattr(self._get_client(), method)(*args, **kwargs)
         except Exception as error:
+            # PING относится к readiness. Остальные ошибки считаем один раз за команду.
+            if method != "ping":
+                CACHE_REQUESTS.labels("error").inc()
+                logger.warning("Redis %s failed: %s", method, error)
             raise CacheUnavailableError(str(error)) from error
 
     async def get(self, key: str) -> Any:
@@ -46,12 +64,26 @@ class PredictionCache:
         except (ValueError, TypeError):
             return None
 
-    async def set(self, key: str, value: Any) -> None:
-        await self._call("set", self.key(key), json.dumps(value), ex=CACHE_TTL)
+    async def begin_fill(self, key: str) -> str | None:
+        token = uuid4().hex
+        acquired = await self._call("set", self.key(f"fill:{key}"), token, ex=FILL_TTL, nx=True)
+        return token if acquired else None
+
+    async def set(self, key: str, value: Any, *, token: str | None = None) -> None:
+        if token is None:
+            await self._call("set", self.key(key), json.dumps(value), ex=CACHE_TTL)
+        else:
+            await self._call(
+                "eval", SAVE_IF_CURRENT, 2, self.key(key), self.key(f"fill:{key}"),
+                token, json.dumps(value), CACHE_TTL,
+            )
 
     async def delete(self, *keys: str) -> None:
         if keys:
-            await self._call("delete", *(self.key(key) for key in keys))
+            # Отменяем и запись, начатую до изменения данных в PostgreSQL.
+            values = [self.key(k) for k in keys]
+            tokens = [self.key(f"fill:{k}") for k in keys]
+            await self._call("delete", *values, *tokens)
 
     async def ping(self) -> bool:
         return await self._call("ping")
