@@ -372,3 +372,34 @@ async def test_invalidation_error_counted_once(caplog):
         await cache.delete("item:1", "task:2")
     assert sample("cache_requests_total", result="error") - before == 1
     assert "Redis delete failed" in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_response_counted_before_background_work():
+    from observability.metrics import MetricsMiddleware
+
+    path = "/test-background"
+    labels = dict(method="GET", path=path)
+    active = sample("http_in_flight_requests")
+    ok = sample("http_requests_total", **labels, status="200")
+    failed = sample("http_requests_total", **labels, status="500")
+    duration = sample("http_request_duration_seconds_count", **labels)
+
+    def check_metrics():
+        assert sample("http_in_flight_requests") == active
+        assert sample("http_requests_total", **labels, status="200") - ok == 1
+        assert sample("http_requests_total", **labels, status="500") == failed
+        assert sample("http_request_duration_seconds_count", **labels) - duration == 1
+
+    async def handler(scope, receive, send):
+        await send({"type": "http.response.start", "status": 200})
+        await send({"type": "http.response.body", "body": b"a", "more_body": True})
+        assert sample("http_in_flight_requests") == active + 1
+        await send({"type": "http.response.body", "body": b"b"})
+        check_metrics()
+        raise RuntimeError("audit failed")
+
+    scope = dict(type="http", path=path, method="GET", route=SimpleNamespace(path=path))
+    with pytest.raises(RuntimeError, match="audit failed"):
+        await MetricsMiddleware(handler)(scope, AsyncMock(), AsyncMock())
+    check_metrics()

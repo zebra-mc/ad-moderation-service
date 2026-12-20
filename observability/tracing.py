@@ -48,12 +48,15 @@ class JsonFormatter(logging.Formatter):
         self.process = process
 
     def format(self, record):
+        request_id = trace_id.get()
+        if request_id is None and record.exc_info:
+            request_id = getattr(record.exc_info[1], "_request_trace_id", None)
         data = {
             "timestamp": datetime.fromtimestamp(record.created, timezone.utc).isoformat(),
             "level": record.levelname,
             "process": self.process,
             "logger": record.name,
-            "trace_id": trace_id.get(),
+            "trace_id": request_id,
             "message": record.getMessage(),
         }
         if record.exc_info:
@@ -102,6 +105,10 @@ class TraceMiddleware:
         with trace_context(value):
             try:
                 await self.app(scope, receive, traced_send)
+            except Exception as exc:
+                # Uvicorn пишет исключение уже после выхода из trace_context.
+                exc._request_trace_id = value
+                raise
             finally:
                 if scope["path"] not in {"/metrics", "/health/live", "/health/ready"}:
                     logger.info("%s %s -> %s", scope["method"], scope["path"], status)

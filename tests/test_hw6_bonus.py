@@ -373,3 +373,23 @@ def test_bulkhead_report_preserves_main_results(tmp_path, monkeypatch):
     text = readme.read_text(encoding="utf-8")
     assert text.startswith("Main results\n") and text.endswith("Trace evidence\n")
     assert "| 8 | 400.00 | 600.00 | 5.00% | 10 | 8.00 | до 10 с |" in text
+
+
+@pytest.mark.asyncio
+async def test_uvicorn_error_keeps_request_id_after_context_reset():
+    from observability.tracing import TraceMiddleware
+
+    async def broken(scope, receive, send):
+        raise RuntimeError("server error")
+
+    scope = dict(type="http", method="GET", path="/broken", headers=[(b"x-request-id", b"error-id")])
+    with pytest.raises(RuntimeError) as error:
+        await TraceMiddleware(broken)(scope, AsyncMock(), AsyncMock())
+    assert trace_id.get() is None
+
+    exc_info = (error.type, error.value, error.value.__traceback__)
+    record = logging.LogRecord("uvicorn.error", logging.ERROR, __file__, 1, "ASGI error", (), exc_info)
+    formatter = JsonFormatter("api")
+    assert json.loads(formatter.format(record))["trace_id"] == "error-id"
+    record.exc_info = None
+    assert json.loads(formatter.format(record))["trace_id"] is None

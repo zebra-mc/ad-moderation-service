@@ -21,7 +21,7 @@ from settings import (
     MODERATION_TOPIC, MODEL_DELAY_MIN_S, MODEL_DELAY_MAX_S,
     MODEL_FAILURE_RATE, MODEL_TIMEOUT_S, MODEL_MAX_CONCURRENCY, MODEL_QUEUE_TIMEOUT_S,
 )
-from storages.predictions import PredictionCache
+from storages.predictions import PredictionCache, invalidate
 
 if TYPE_CHECKING:
     from asyncpg import Connection
@@ -158,5 +158,4 @@ class ModerationService:
                 if not await ItemRepository(conn).close(item_id):
                     raise ItemNotFoundError
                 task_ids = await ModerationTaskRepository(conn).delete_for_item(item_id)
-                # Если Redis не ответит, откатим закрытие, а не оставим старый кэш.
-                await self.cache.delete(f"item:{item_id}", *(f"task:{i}" for i in task_ids))
+                await invalidate(conn, self.cache, f"item:{item_id}", *(f"task:{i}" for i in task_ids))

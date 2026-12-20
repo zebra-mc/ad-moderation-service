@@ -4,12 +4,13 @@ from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
+from prometheus_client import REGISTRY
 
 from jobs import moderation_worker as worker
 from repositories.moderation_tasks import ModerationTaskRepository
+from repositories.users import UserRepository
 from settings import MODERATION_TOPIC
 from storages import predictions
-from storages.predictions import CacheUnavailableError
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
 
@@ -173,19 +174,57 @@ async def test_close_missing_item_db(async_client, missing_item_id):
     assert response.status_code == 404
 
 
-async def test_close_rolls_back_if_cache_unavailable(async_client, db_connection, moderation_items, redis_cache, monkeypatch):
+async def test_close_when_redis_delete_fails(async_client, db_connection, moderation_items, redis_cache, monkeypatch):
     item_id = await moderation_items()
+    params = {"item_id": item_id}
     task_id = await create_task(async_client, item_id)
+    assert (await async_client.get("/simple_predict", params=params)).status_code == 200
     assert (await async_client.get(f"/moderation_result/{task_id}")).status_code == 200
-
+    raw = redis_cache._get_client()
+    before = REGISTRY.get_sample_value("cache_requests_total", {"result": "error"})
     with monkeypatch.context() as patch:
-        patch.setattr(redis_cache, "delete", AsyncMock(side_effect=CacheUnavailableError("redis offline")))
-        response = await async_client.post("/close", params={"item_id": item_id})
-        assert response.status_code == 500
+        patch.setattr(raw, "delete", AsyncMock(side_effect=ConnectionError("redis offline")))
+        response = await async_client.post("/close", params=params)
+        assert response.status_code == 200
+        assert REGISTRY.get_sample_value("cache_requests_total", {"result": "error"}) - before == 1
+        # Redis все еще хранит старые значения, а повторный DEL тоже не работает.
+        assert await raw.exists(redis_cache.key(f"item:{item_id}"))
+        assert (await async_client.get("/simple_predict", params=params)).status_code == 404
 
-    assert await db_connection.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id) is False
-    assert await db_connection.fetchval("SELECT status FROM moderation_results WHERE id = $1", task_id) == "pending"
-    assert (await redis_cache.get(f"task:{task_id}"))["status"] == "pending"
+    assert await db_connection.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id)
+    assert await db_connection.fetchval("SELECT id FROM moderation_results WHERE id = $1", task_id) is None
+    pending = "SELECT keys FROM cache_invalidations WHERE prefix = $1"
+    assert await db_connection.fetchval(pending, redis_cache.prefix) == [f"item:{item_id}", f"task:{task_id}"]
+    # После перезапуска API уведомление могло быть пропущено.
+    await redis_cache.invalidations.close()
+    assert (await async_client.get(f"/moderation_result/{task_id}")).status_code == 404
+    assert (await async_client.get("/simple_predict", params=params)).status_code == 404
+    assert await db_connection.fetchval(pending, redis_cache.prefix) is None
+    assert not await raw.exists(redis_cache.key(f"item:{item_id}"), redis_cache.key(f"task:{task_id}"))
+
+
+async def test_seller_change_when_delete_fails(async_client, db_connection, create_ad, redis_cache, monkeypatch):
+    ad = await create_ad()
+    params = {"item_id": ad["item_id"]}
+    assert (await async_client.get("/simple_predict", params=params)).json() is True
+    with monkeypatch.context() as patch:
+        patch.setattr(redis_cache._get_client(), "delete", AsyncMock(side_effect=ConnectionError()))
+        assert await UserRepository(db_connection).set_verified(ad["seller_id"], True, redis_cache)
+    assert (await async_client.get("/simple_predict", params=params)).json() is False
+    assert await redis_cache.get(f"item:{ad['item_id']}") is False
+
+
+async def test_deferred_invalidation_rolled_back_with_data(db_connection, redis_cache, monkeypatch):
+    from storages.predictions import invalidate
+
+    monkeypatch.setattr(redis_cache._get_client(), "delete", AsyncMock(side_effect=ConnectionError()))
+    with pytest.raises(RuntimeError, match="abort"):
+        async with db_connection.transaction():
+            await invalidate(db_connection, redis_cache, "item:1")
+            raise RuntimeError("abort")
+    assert not await db_connection.fetchval(
+        "SELECT count(*) FROM cache_invalidations WHERE prefix = $1", redis_cache.prefix,
+    )
 
 
 async def test_close_between_select_and_cache_write(async_client, create_ad, redis_cache, monkeypatch):
@@ -220,3 +259,33 @@ async def test_late_pending_does_not_replace_completed(redis_cache):
     await redis_cache.set(key, result, token=new)
     assert await redis_cache.get(key) == result
     assert await redis_cache._get_client().ttl(redis_cache.key(f"fill:{key}")) == -2
+
+
+async def test_old_get_cannot_bypass_concurrent_recovery(async_client, create_ad, redis_cache, monkeypatch):
+    item_id = (await create_ad())["item_id"]
+    params = {"item_id": item_id}
+    assert (await async_client.get("/simple_predict", params=params)).status_code == 200
+    raw = redis_cache._get_client()
+    get = raw.get
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def delayed_get(key):
+        value = await get(key)
+        if not started.is_set():
+            assert value is not None
+            started.set()
+            await release.wait()
+        return value
+
+    monkeypatch.setattr(raw, "get", delayed_get)
+    first = asyncio.create_task(async_client.get("/simple_predict", params=params))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        with monkeypatch.context() as patch:
+            patch.setattr(raw, "delete", AsyncMock(side_effect=ConnectionError()))
+            assert (await async_client.post("/close", params=params)).status_code == 200
+        assert (await async_client.get("/simple_predict", params=params)).status_code == 404
+    finally:
+        release.set()
+        result = await first
+    assert result.status_code == 404

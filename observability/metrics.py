@@ -59,30 +59,35 @@ class MetricsMiddleware:
             return
 
         started = perf_counter()
-        finished = None
+        recorded = False
         status = 500
 
-        async def measured_send(message):
-            nonlocal status, finished
-            if message["type"] == "http.response.start":
-                status = message["status"]
-            await send(message)
-            if message["type"] == "http.response.body" and not message.get("more_body", False):
-                finished = perf_counter()
-
-        HTTP_IN_FLIGHT.inc()
-        try:
-            await self.app(scope, receive, measured_send)
-        except Exception:
-            if finished is None:
-                status = 500
-            raise
-        finally:
+        def record(code):
+            nonlocal recorded
+            if recorded:
+                return
+            recorded = True
+            elapsed = perf_counter() - started
             HTTP_IN_FLIGHT.dec()
             route = getattr(scope.get("route"), "path", None) or "unmatched"
             method = scope["method"]
             # Не заводим отдельные ряды для произвольных HTTP-методов.
             if method not in {"GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS", "TRACE", "CONNECT"}:
                 method = "OTHER"
-            HTTP_REQUESTS.labels(method, route, str(status)).inc()
-            HTTP_DURATION.labels(method, route).observe((finished or perf_counter()) - started)
+            HTTP_REQUESTS.labels(method, route, str(code)).inc()
+            HTTP_DURATION.labels(method, route).observe(elapsed)
+
+        async def measured_send(message):
+            nonlocal status
+            if message["type"] == "http.response.start":
+                status = message["status"]
+            await send(message)
+            if message["type"] == "http.response.body" and not message.get("more_body", False):
+                # BackgroundTasks могут продолжать работу после отправки ответа.
+                record(status)
+
+        HTTP_IN_FLIGHT.inc()
+        try:
+            await self.app(scope, receive, measured_send)
+        finally:
+            record(500)

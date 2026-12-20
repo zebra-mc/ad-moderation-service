@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from observability.metrics import CACHE_REQUESTS
 from settings import CACHE_PREFIX, REDIS_URL
+from storages.invalidations import CacheInvalidations, CacheUnavailableError, defer_delete
 
 logger = logging.getLogger(__name__)
 CACHE_TTL = 300
@@ -22,15 +23,22 @@ return 1
 """
 
 
-class CacheUnavailableError(RuntimeError):
-    pass
+async def invalidate(conn, cache, *keys):
+    if not keys:
+        return
+    try:
+        await cache.delete(*keys)
+    except CacheUnavailableError:
+        # Не откатываем изменение из-за недоступного Redis.
+        await defer_delete(conn, cache.prefix, keys)
 
 
 class PredictionCache:
-    def __init__(self, url: str = REDIS_URL, prefix: str = CACHE_PREFIX, client=None):
+    def __init__(self, url: str = REDIS_URL, prefix: str = CACHE_PREFIX, client=None, *, database_url=None):
         self.url = url
         self.prefix = prefix
         self._client = client
+        self.invalidations = CacheInvalidations(database_url, prefix) if database_url else None
 
     def _get_client(self):
         if self._client is None:
@@ -50,13 +58,26 @@ class PredictionCache:
             return await getattr(self._get_client(), method)(*args, **kwargs)
         except Exception as error:
             # PING относится к readiness. Остальные ошибки считаем один раз за команду.
+            if self.invalidations is not None and method in ("get", "delete"):
+                self.invalidations.pending = True
             if method != "ping":
                 CACHE_REQUESTS.labels("error").inc()
                 logger.warning("Redis %s failed: %s", method, error)
             raise CacheUnavailableError(str(error)) from error
 
     async def get(self, key: str) -> Any:
+        queue = self.invalidations
+        revision = queue.revision if queue else None
         value = await self._call("get", self.key(key))
+        if queue and queue.needs_check():
+            if not await queue.recover(self.delete):
+                raise CacheUnavailableError("Pending cache invalidations")
+        # Если за время GET мы или соседний запрос очистили кэш, перечитываем ключ.
+        if queue and value is not None and queue.revision != revision:
+            revision = queue.revision
+            value = await self._call("get", self.key(key))
+            if queue.needs_check() or queue.revision != revision:
+                raise CacheUnavailableError("Cache changed during read")
         if value is None:
             return None
         try:
@@ -89,6 +110,8 @@ class PredictionCache:
         return await self._call("ping")
 
     async def close(self) -> None:
+        if self.invalidations is not None:
+            await self.invalidations.close()
         if self._client is not None:
             await self._client.aclose()
             self._client = None

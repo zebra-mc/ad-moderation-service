@@ -76,11 +76,15 @@ async def test_close_missing_item_does_not_delete_anything(close_service):
 
 
 @pytest.mark.asyncio
-async def test_close_propagates_invalidation_error(close_service):
+async def test_close_defers_invalidation_when_redis_is_down(close_service):
     service, conn = close_service
     conn.fetchval.return_value = 3
     conn.fetch.return_value = [{"id": 7}]
     service.cache.delete.side_effect = CacheUnavailableError("redis offline")
 
-    with pytest.raises(CacheUnavailableError):
-        await service.close(3)
+    service.cache.prefix = "test"
+    await service.close(3)
+    insert, notify = conn.execute.await_args_list[-2:]
+    assert "INSERT INTO cache_invalidations" in insert.args[0]
+    assert insert.args[1:] == ("test", ["item:3", "task:7"])
+    assert "pg_notify" in notify.args[0]

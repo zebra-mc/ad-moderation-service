@@ -53,7 +53,7 @@ def create_app(
         )
         database = Database(dsn)
         prediction_cache = cache if cache is not None else PredictionCache(
-            os.getenv("REDIS_URL", REDIS_URL),
+            os.getenv("REDIS_URL", REDIS_URL), database_url=dsn,
         )
         app.state.database = database
         app.state.prediction_cache = prediction_cache

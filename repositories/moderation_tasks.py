@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 from uuid import UUID
 
-from storages.predictions import PredictionCache
+from storages.predictions import PredictionCache, invalidate
 
 if TYPE_CHECKING:
     from asyncpg import Connection
@@ -66,7 +66,7 @@ class ModerationTaskRepository:
             task_id, is_violation,
         )
         if self.cache is not None:
-            await self.cache.delete(f"task:{task_id}")
+            await invalidate(self.conn, self.cache, f"task:{task_id}")
 
     async def fail(self, task_id: int, error_message: str):
         created_at = await self.conn.fetchval(
@@ -80,7 +80,7 @@ class ModerationTaskRepository:
             task_id, error_message,
         )
         if self.cache is not None:
-            await self.cache.delete(f"task:{task_id}")
+            await invalidate(self.conn, self.cache, f"task:{task_id}")
 
         return created_at
 

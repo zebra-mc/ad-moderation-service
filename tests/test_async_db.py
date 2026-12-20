@@ -376,26 +376,36 @@ async def test_monitor_metrics(isolated_database, db_connection):
     assert result["alert"] is True
 
 
-async def test_worker_does_not_commit_if_cache_invalidation_fails(
-    db_connection, async_client, task, worker_dependencies, redis_cache, monkeypatch,
+@pytest.mark.parametrize("final_status", ["completed", "failed"])
+async def test_worker_commits_when_cache_delete_fails(
+    db_connection, async_client, task, worker_dependencies, redis_cache, monkeypatch, final_status,
 ):
-    from storages.predictions import CacheUnavailableError
+    from storages.predictions import PredictionCache
 
     deps = worker_dependencies
     assert (await get_result(async_client, task.id))["status"] == "pending"
-    with monkeypatch.context() as patch:
-        patch.setattr(redis_cache, "delete", AsyncMock(side_effect=CacheUnavailableError("redis offline")))
-        with pytest.raises(CacheUnavailableError):
-            await consume(deps, task)
-    deps.consumer.commit.assert_not_awaited()
-    deps.producer.send_and_wait.assert_not_awaited()
-    assert await db_connection.fetchval("SELECT status FROM moderation_results WHERE id = $1", task.id) == "pending"
-    assert await db_connection.fetchval(
-        "SELECT count(*) FROM processed_events WHERE event_id = $1", task.row["event_id"],
-    ) == 0
+    if final_status == "failed":
+        monkeypatch.setattr(deps.service, "predict_item", AsyncMock(side_effect=worker.PermanentModerationError("bad")))
+    # Воркер и API используют разные экземпляры кэша с общим префиксом.
+    raw = AsyncMock()
+    raw.delete.side_effect = ConnectionError("redis offline")
+    worker_cache = PredictionCache(prefix=redis_cache.prefix, client=raw)
+    monkeypatch.setattr(deps.service, "cache", worker_cache)
     await consume(deps, task)
     assert_commit(deps, task)
-    assert (await get_result(async_client, task.id))["status"] == "completed"
+    await assert_processed(db_connection, task)
+    assert deps.producer.send_and_wait.await_count == int(final_status == "failed")
+    key = f"task:{task.id}"
+    stale = await redis_cache._get_client().get(redis_cache.key(key))
+    assert json.loads(stale)["status"] == "pending"
+    assert await db_connection.fetchval(
+        "SELECT keys FROM cache_invalidations WHERE prefix = $1", redis_cache.prefix,
+    ) == [key]
+    assert (await get_result(async_client, task.id))["status"] == final_status
+    assert (await redis_cache.get(key))["status"] == final_status
+    assert not await db_connection.fetchval(
+        "SELECT count(*) FROM cache_invalidations WHERE prefix = $1", redis_cache.prefix,
+    )
 
 
 async def test_trace_through_real_outbox_and_worker(

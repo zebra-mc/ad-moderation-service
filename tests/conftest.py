@@ -84,7 +84,10 @@ async def redis_cache():
 
     url = os.getenv("TEST_REDIS_URL", "redis://127.0.0.1:6380/0")
     client = Redis.from_url(url, decode_responses=True, socket_connect_timeout=2, socket_timeout=2)
-    cache = PredictionCache(prefix=f"moderation:test:{uuid4()}", client=client)
+    cache = PredictionCache(
+        prefix=f"moderation:test:{uuid4()}", client=client,
+        database_url=os.getenv("TEST_DATABASE_URL", DEFAULT_TEST_DATABASE_URL),
+    )
     try:
         await client.ping()
         try:
