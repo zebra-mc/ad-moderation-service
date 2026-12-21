@@ -1,15 +1,15 @@
 import asyncio
 import logging
-import os
+import signal
 
 from prometheus_client import start_http_server
 
-from database import DEFAULT_DATABASE_URL, Database
-from jobs.kafka import get_producer
+from clients.kafka import get_producer
+from clients.postgres import Database
 from observability.metrics import OUTBOX_OLDEST, OUTBOX_UNPUBLISHED
 from observability.tracing import configure_logging, trace_context, trace_headers
 from repositories.outbox import OutboxRepository
-from settings import RELAY_METRICS_PORT
+from settings import RELAY_METRICS_PORT, database_url
 
 logger = logging.getLogger(__name__)
 BATCH_SIZE = 100
@@ -64,7 +64,7 @@ async def monitor_outbox(database: Database) -> None:
 
 
 async def main() -> None:
-    database = Database(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
+    database = Database(database_url())
     monitor = asyncio.create_task(monitor_outbox(database))
     try:
         while True:
@@ -89,6 +89,8 @@ async def main() -> None:
 
 
 if __name__ == "__main__":
+    if hasattr(signal, "SIGBREAK"):
+        signal.signal(signal.SIGBREAK, signal.default_int_handler)
     configure_logging("relay")
     start_http_server(RELAY_METRICS_PORT)
     try:

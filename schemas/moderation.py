@@ -1,12 +1,14 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import AwareDatetime, BaseModel, Field
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 JsonId = Annotated[int, Field(strict=True, gt=0, le=2**63 - 1)]
 
 
 class AsyncPredictRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
     item_id: JsonId
 
 

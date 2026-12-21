@@ -1,4 +1,4 @@
-"""Сравнение цен в магазинах через asyncio. Условие — в README.md."""
+"""Сравнение цен в магазинах через asyncio. Условие - в README.md."""
 
 import asyncio
 
@@ -20,7 +20,7 @@ async def fetch_price(shop: str) -> int:
 
 
 async def get_prices_sequential(shops: list[str]) -> list[int]:
-    """Запросить цены по очереди: следующий запрос — только после предыдущего.
+    """Запросить цены по очереди: следующий запрос - только после предыдущего.
 
     Подсказка: обычный цикл for и await fetch_price(...) внутри.
     """

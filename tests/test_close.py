@@ -56,7 +56,7 @@ async def test_close_deletes_all_cached_results(close_service):
 
     await service.close(3)
     conn.transaction.assert_called_once()
-    conn.execute.assert_awaited_once_with("UPDATE items SET is_closed = TRUE WHERE id = $1", 3)
+    conn.execute.assert_awaited_once_with("UPDATE advertisements SET is_closed = TRUE WHERE id = $1", 3)
     conn.fetch.assert_awaited_once_with(
         "DELETE FROM moderation_results WHERE item_id = $1 RETURNING id", 3,
     )

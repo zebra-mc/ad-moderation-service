@@ -162,7 +162,6 @@ def monitor_paths(tmp_path, monkeypatch):
 
 
 def test_monitor_database_unavailable(monkeypatch, monitor_paths):
-    pytest.importorskip("fcntl")
     monkeypatch.setattr(monitor, "collect_metrics", AsyncMock(side_effect=OSError("db unavailable")))
 
     assert monitor.main() == 1
@@ -172,12 +171,11 @@ def test_monitor_database_unavailable(monkeypatch, monitor_paths):
 
 
 def test_monitor_does_not_overlap(monkeypatch, monitor_paths):
-    fcntl = pytest.importorskip("fcntl")
     check = AsyncMock(return_value={"ok": True})
     monkeypatch.setattr(monitor, "check", check)
 
-    with monitor.LOCK_FILE.open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    with monitor.LOCK_FILE.open("a+b") as lock:
+        assert monitor.try_lock(lock)
         assert monitor.main() == 0
         check.assert_not_awaited()
         assert not monitor_paths.exists()
@@ -235,3 +233,19 @@ async def test_worker_waits_to_save_failed_task(monkeypatch, event):
     assert finish.await_count == 2
     assert finish.await_args.args[-1].attempts == 3
     sleep.assert_awaited_once_with(worker.RECONNECT_INTERVAL)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_db_does_not_block_worker_forever(monkeypatch, event):
+    error = worker.TemporaryModerationError("timeout")
+    finish = AsyncMock(side_effect=OSError("database unavailable"))
+    monkeypatch.setattr(worker, "handle_with_retry", AsyncMock(side_effect=error))
+    monkeypatch.setattr(worker, "finish_failed", finish)
+    monkeypatch.setattr(worker.asyncio, "sleep", AsyncMock())
+    msg = SimpleNamespace(value=event.model_dump_json().encode(), topic=MODERATION_TOPIC, partition=1, offset=3)
+    consumer = AsyncMock()
+
+    with pytest.raises(OSError, match="database unavailable"):
+        await worker.consume_message(None, None, AsyncMock(), consumer, msg)
+    assert finish.await_count == worker.MAX_ATTEMPTS
+    consumer.commit.assert_not_awaited()

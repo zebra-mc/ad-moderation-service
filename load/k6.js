@@ -1,6 +1,6 @@
 import http from 'k6/http';
 import { SharedArray } from 'k6/data';
-import { Rate } from 'k6/metrics';
+import { Counter, Rate } from 'k6/metrics';
 
 const ids = new SharedArray('item ids', () => JSON.parse(open('./item_ids.json')));
 const rate = Number(__ENV.RATE || 30);
@@ -10,6 +10,8 @@ const runName = __ENV.RUN_NAME || 'manual';
 const available = new Rate('simple_predict_available');
 const fast = new Rate('simple_predict_fast');
 const unexpected4xx = new Rate('simple_predict_unexpected_4xx');
+const transportErrors = new Counter('transport_errors');
+const serverErrors = new Counter('http_5xx');
 
 export const options = {
     scenarios: {
@@ -42,6 +44,8 @@ export default function () {
     });
     // Транспортная ошибка не считается успешным ответом.
     available.add(response.status > 0 && response.status < 500);
+    transportErrors.add(response.status === 0 ? 1 : 0);
+    serverErrors.add(response.status >= 500 ? 1 : 0);
     fast.add(response.status > 0 && response.timings.duration <= 500);
     unexpected4xx.add(response.status >= 400 && response.status < 500);
 }
@@ -54,6 +58,8 @@ export function handleSummary(data) {
         duration,
         actual_rps: values('http_reqs').rate,
         requests: values('http_reqs').count,
+        transport_errors: values('transport_errors').count,
+        http_5xx: values('http_5xx').count,
         p50_ms: latency.med,
         p95_ms: latency['p(95)'],
         p99_ms: latency['p(99)'],

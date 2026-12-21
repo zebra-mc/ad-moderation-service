@@ -1,6 +1,4 @@
 #!/usr/bin/env sh
-set -e
+set -eu
 
-docker compose exec -T redpanda rpk topic create moderation.requests -p 3 || true
-docker compose exec -T redpanda rpk topic create moderation.requests.dlq -p 1 || true
-docker compose exec -T redpanda rpk topic list
+python -c 'from scripts.prepare import create_topics; create_topics()'

@@ -125,11 +125,7 @@ class ModerationService:
     async def async_predict(self, item_id: int) -> int:
         async with self._connection_factory() as conn:
             async with conn.transaction():
-                # Проверяем объявление до создания задачи и держим блокировку до коммита.
-                exists = await conn.fetchval(
-                    "SELECT id FROM items WHERE id = $1 AND NOT is_closed FOR KEY SHARE", item_id,
-                )
-                if exists is None:
+                if not await ItemRepository(conn).lock_open(item_id):
                     raise ItemNotFoundError
 
                 task = await ModerationTaskRepository(conn).create(item_id)

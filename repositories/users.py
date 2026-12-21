@@ -41,6 +41,6 @@ class UserRepository:
             await self.conn.execute(
                 "UPDATE users SET is_verified = $2 WHERE id = $1", user_id, is_verified,
             )
-            items = await self.conn.fetch("SELECT id FROM items WHERE seller_id = $1", user_id)
+            items = await self.conn.fetch("SELECT id FROM advertisements WHERE seller_id = $1", user_id)
             await invalidate(self.conn, cache, *(f"item:{row['id']}" for row in items))
             return True

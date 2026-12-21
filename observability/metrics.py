@@ -5,7 +5,7 @@ from prometheus_client.core import CounterMetricFamily
 from starlette.routing import Match, Route
 
 # Мелкие бакеты для ответов из Redis, дальше порог SLO 0.5 с,
-# таймаут 3 с и исходная задержка модели до 6 с.
+# таймаут 3 с и эксперименты с долгими ответами модели.
 HTTP_BUCKETS = (0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.2, 0.3,
                 0.5, 0.75, 1, 2, 3, 4, 6, 10)
 HTTP_REQUESTS = Counter("http_requests_total", "HTTP responses", ["method", "path", "status"])

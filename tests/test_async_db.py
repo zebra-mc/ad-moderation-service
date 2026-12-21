@@ -271,7 +271,7 @@ async def assert_failed(deps, async_client, db_connection, task, error_type, err
 
 async def test_worker_deleted_item(db_connection, async_client, task, worker_dependencies, monkeypatch, redis_cache):
     deps = worker_dependencies
-    await db_connection.execute("DELETE FROM items WHERE id = $1", task.item_id)
+    await db_connection.execute("DELETE FROM advertisements WHERE id = $1", task.item_id)
     predict = AsyncMock(wraps=deps.service.predict_item)
     monkeypatch.setattr(deps.service, "predict_item", predict)
     assert (await get_result(async_client, task.id))["status"] == "pending"

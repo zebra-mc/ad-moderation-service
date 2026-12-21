@@ -69,7 +69,7 @@ def connection_mock():
     "is_verified_seller, images_qty, expected",
     [(False, 0, True), (True, 0, False)],
 )
-async def test_simple_predict_reads_and_rechecks(
+async def test_simple_predict_reads_ad_and_seller_in_one_query(
     connection_mock, valid_ad, is_verified_seller, images_qty, expected, mock_cache,
 ):
     valid_ad["is_verified_seller"] = is_verified_seller
@@ -81,13 +81,13 @@ async def test_simple_predict_reads_and_rechecks(
     result = await service.simple_predict(valid_ad["item_id"])
 
     assert result is expected
-    assert connection_factory.call_count == 2
-    assert conn.fetchrow.await_count == 2
+    connection_factory.assert_called_once_with()
+    conn.fetchrow.assert_awaited_once()
     query, item_id = conn.fetchrow.await_args.args
     assert "JOIN users" in query
     assert "WHERE i.id = $1" in query
     assert item_id == valid_ad["item_id"]
-    assert conn.transaction.call_count == 1
+    assert "FOR SHARE OF i, u" in query
     mock_cache.get.assert_awaited_once_with(f"item:{item_id}")
     mock_cache.set.assert_awaited_once_with(f"item:{item_id}", expected, token="fill-token")
 

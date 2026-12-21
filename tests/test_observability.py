@@ -9,7 +9,7 @@ import pytest
 from fastapi.testclient import TestClient
 from prometheus_client import REGISTRY
 
-from database import Database
+from clients.postgres import Database
 from jobs import moderation_worker as worker
 from jobs.outbox_relay import update_outbox_metrics
 from main import create_app
@@ -165,7 +165,9 @@ def test_redis_degrades_and_recovers(valid_ad, fake_connection, stage):
         response = client.get("/simple_predict", params={"item_id": valid_ad["item_id"]})
         assert response.status_code == 200
         assert response.json() is False
-        assert sample("cache_requests_total", result="error") - before == (2 if stage == "both" else 1)
+        assert sample("cache_requests_total", result="error") - before == 1
+        if stage in ("get", "both"):
+            raw_client.set.assert_not_awaited()
         raw_client.get.side_effect = None
         raw_client.set.side_effect = None
         raw_client.eval.side_effect = None
@@ -225,26 +227,63 @@ def test_health_checks(db_ok, redis_ok, code, state, unavailable, fake_connectio
 @pytest.mark.asyncio
 @pytest.mark.parametrize("query_fails", [False, True])
 async def test_db_pool_in_use_counts_connection_until_release(monkeypatch, query_fails):
-    before = sample("db_pool_in_use")
+    idle = 1
     during_release = []
 
     @asynccontextmanager
     async def acquire(timeout):
+        nonlocal idle
+        idle = 0
         try:
             yield object()
         finally:
             during_release.append(sample("db_pool_in_use"))
+            idle = 1
 
+    pool = SimpleNamespace(acquire=acquire, close=AsyncMock(),
+                           get_size=lambda: 1, get_idle_size=lambda: idle)
+    monkeypatch.setattr("asyncpg.create_pool", AsyncMock(return_value=pool))
     db = Database("test")
-    monkeypatch.setattr(db, "_get_pool", AsyncMock(return_value=SimpleNamespace(acquire=acquire)))
-    with pytest.raises(RuntimeError, match="query failed") if query_fails else nullcontext():
-        async with db.get_connection():
-            assert sample("db_pool_in_use") - before == 1
-            if query_fails:
-                raise RuntimeError("query failed")
+    try:
+        with pytest.raises(RuntimeError, match="query failed") if query_fails else nullcontext():
+            async with db.get_connection():
+                assert sample("db_pool_in_use") == 1
+                if query_fails:
+                    raise RuntimeError("query failed")
+        assert during_release == [1]
+        assert sample("db_pool_in_use") == 0
+    finally:
+        await db.close()
 
-    assert during_release == [before + 1]
-    assert sample("db_pool_in_use") == before
+
+@pytest.mark.asyncio
+async def test_pool_handoff_does_not_count_one_connection_twice(monkeypatch):
+    idle = 1
+    db = Database("test")
+
+    @asynccontextmanager
+    async def acquire(timeout):
+        nonlocal idle
+        assert idle == 1
+        idle = 0
+        yield object()
+        idle = 1
+        if not readings:
+            # Новый запрос получил соединение до выхода из первого контекста.
+            async with db.get_connection():
+                readings.append(sample("db_pool_in_use"))
+
+    readings = []
+    pool = SimpleNamespace(acquire=acquire, close=AsyncMock(),
+                           get_size=lambda: 1, get_idle_size=lambda: idle)
+    monkeypatch.setattr("asyncpg.create_pool", AsyncMock(return_value=pool))
+    try:
+        async with db.get_connection():
+            assert sample("db_pool_in_use") == 1
+        assert readings == [1]
+    finally:
+        await db.close()
+    assert sample("db_pool_in_use") == 0
 
 
 def test_pool_timeout_returns_503(mock_cache, monkeypatch):
@@ -297,9 +336,12 @@ async def test_no_connection_during_worker_model(fake_connection, mock_cache, va
 async def test_changed_ad_not_cached(fake_connection, mock_cache, valid_ad):
     service = ModerationService(ModerationRepository(), fake_connection.factory, mock_cache)
     changed = valid_ad | {"images_qty": 0}
-    fake_connection.conn.fetchrow.side_effect = [valid_ad, changed, changed]
+    fake_connection.conn.fetchrow.side_effect = [valid_ad, changed]
+    mock_cache.begin_fill.side_effect = ["old", "new"]
+    mock_cache.set.side_effect = [False, True]
     assert await service.simple_predict(valid_ad["item_id"]) is True
-    mock_cache.set.assert_awaited_once_with(f"item:{valid_ad['item_id']}", True, token="fill-token")
+    assert mock_cache.set.await_count == 2
+    mock_cache.set.assert_awaited_with(f"item:{valid_ad['item_id']}", True, token="new")
 
 
 @pytest.mark.asyncio
@@ -359,9 +401,11 @@ async def test_worker_model_timeout_is_temporary(fake_connection, mock_cache, va
 async def test_closed_ad_during_model_is_not_cached(fake_connection, mock_cache, valid_ad):
     service = ModerationService(ModerationRepository(), fake_connection.factory, mock_cache)
     fake_connection.conn.fetchrow.side_effect = [valid_ad, None]
+    mock_cache.set.return_value = False
     with pytest.raises(moderation.ItemNotFoundError):
         await service.simple_predict(valid_ad["item_id"])
-    mock_cache.set.assert_not_awaited()
+    mock_cache.set.assert_awaited_once()
+    assert fake_connection.conn.fetchrow.await_count == 2
 
 
 @pytest.mark.asyncio

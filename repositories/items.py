@@ -22,7 +22,7 @@ class ItemRepository:
     ) -> int:
         return await self.conn.fetchval(
             """
-            INSERT INTO items (seller_id, name, description, category, images_qty)
+            INSERT INTO advertisements (seller_id, name, description, category, images_qty)
             VALUES ($1, $2, $3, $4, $5)
             RETURNING id
             """,
@@ -40,7 +40,7 @@ class ItemRepository:
             """
             SELECT i.seller_id, u.is_verified AS is_verified_seller,
                    i.id AS item_id, i.name, i.description, i.category, i.images_qty
-            FROM items AS i
+            FROM advertisements AS i
             JOIN users AS u ON u.id = i.seller_id
             WHERE i.id = $1 AND NOT i.is_closed
             """ + (" FOR SHARE OF i, u" if for_share else ""),
@@ -51,11 +51,18 @@ class ItemRepository:
 
         return PredictionData(**dict(row))
 
+    async def lock_open(self, item_id: int) -> bool:
+        row = await self.conn.fetchval(
+            "SELECT id FROM advertisements WHERE id = $1 AND NOT is_closed FOR KEY SHARE",
+            item_id,
+        )
+        return row is not None
+
     async def close(self, item_id: int) -> bool:
         exists = await self.conn.fetchval(
-            "SELECT id FROM items WHERE id = $1 FOR UPDATE", item_id,
+            "SELECT id FROM advertisements WHERE id = $1 FOR UPDATE", item_id,
         )
         if exists is None:
             return False
-        await self.conn.execute("UPDATE items SET is_closed = TRUE WHERE id = $1", item_id)
+        await self.conn.execute("UPDATE advertisements SET is_closed = TRUE WHERE id = $1", item_id)
         return True

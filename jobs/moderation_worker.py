@@ -11,15 +11,16 @@ from uuid import UUID
 from pydantic import ValidationError
 from prometheus_client import start_http_server
 
-from database import DEFAULT_DATABASE_URL, Database
-from jobs.kafka import get_consumer, get_producer
+from clients.kafka import get_consumer, get_producer
+from clients.postgres import Database
 from observability.metrics import MODERATION_DLQ, MODERATION_E2E, MODERATION_MESSAGES, MODERATION_RETRIES
 from observability.tracing import configure_logging, message_trace_id, trace_context, trace_headers
 from repositories.moderation import ModerationRepository
 from repositories.moderation_tasks import ModerationTaskRepository
+from repositories.outbox import OutboxRepository
 from schemas.moderation import ModerationEvent
 from services.moderation import ItemNotFoundError, ModelError, ModerationService
-from settings import MODERATION_DLQ_TOPIC, REDIS_URL, WORKER_METRICS_PORT
+from settings import MODERATION_DLQ_TOPIC, REDIS_URL, WORKER_METRICS_PORT, database_url
 from storages.predictions import CacheUnavailableError, PredictionCache
 
 logger = logging.getLogger(__name__)
@@ -194,11 +195,9 @@ async def finish_failed(database: Database, producer, msg, original, error, *, c
                     logger.info("Skipping duplicate event %s", event_id)
                     return False
                 # Если payload повредился, пробуем найти исходный task_id в outbox.
-                payload = await conn.fetchval(
-                    "SELECT payload FROM outbox WHERE event_id = $1", event_id,
-                )
+                payload = await OutboxRepository(conn).get_payload(event_id)
                 if payload is not None:
-                    _, original_task_id = get_message_ids(json.loads(payload))
+                    _, original_task_id = get_message_ids(payload)
                     task_id = original_task_id or task_id
             if task_id is not None:
                 created_at = await tasks.fail(task_id, error_text(error))
@@ -217,8 +216,8 @@ async def process_message(database: Database, service: ModerationService, produc
         MODERATION_MESSAGES.labels("completed" if completed else "duplicate").inc()
     except (TemporaryModerationError, PermanentModerationError) as error:
         logger.error("Message %s:%s failed: %s", msg.partition, msg.offset, error)
-        # Если БД лежит, дожидаемся возможности записать failed, не коммитя offset.
-        while True:
+        # Если БД так и не ответит, переподключимся без коммита offset.
+        for attempt in range(MAX_ATTEMPTS):
             try:
                 failed = await finish_failed(
                     database, producer, msg, original, error,
@@ -227,7 +226,7 @@ async def process_message(database: Database, service: ModerationService, produc
                 MODERATION_MESSAGES.labels("failed" if failed else "duplicate").inc()
                 break
             except Exception as finish_error:
-                if not is_temporary_error(finish_error):
+                if not is_temporary_error(finish_error) or attempt + 1 == MAX_ATTEMPTS:
                     raise
                 logger.warning("Could not finish failed task: %s", finish_error)
                 await asyncio.sleep(RECONNECT_INTERVAL)
@@ -287,11 +286,14 @@ async def main() -> int:
         loop.call_soon_threadsafe(stop.set)
 
     # signal.signal работает и на Windows при запуске в главном потоке.
+    signals = [signal.SIGINT, signal.SIGTERM]
+    if hasattr(signal, "SIGBREAK"):
+        signals.append(signal.SIGBREAK)
     previous_handlers = {
         sig: signal.signal(sig, request_shutdown)
-        for sig in (signal.SIGINT, signal.SIGTERM)
+        for sig in signals
     }
-    database = Database(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
+    database = Database(database_url())
     cache = PredictionCache(os.getenv("REDIS_URL", REDIS_URL))
     service = ModerationService(ModerationRepository(), database.get_connection, cache)
     try:

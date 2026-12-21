@@ -7,7 +7,7 @@ from urllib.request import urlopen
 
 from prometheus_client.parser import text_string_to_metric_families
 
-from scripts.load_test import ROOT, RESULTS, fmt, iso, query, replace_section
+from scripts.load_test import ROOT, RESULTS, clear_load_cache, fmt, iso, query, replace_section
 
 API = "http://127.0.0.1:8000"
 
@@ -56,8 +56,7 @@ def run(args):
     report_path = RESULTS / f"{name}.bulkhead.json"
     summary.unlink(missing_ok=True)
     report_path.unlink(missing_ok=True)
-    # Только локальный учебный Redis. Оба прогона начинаются с пустого кэша.
-    subprocess.run(["docker", "compose", "exec", "-T", "redis", "redis-cli", "FLUSHALL"], cwd=ROOT, check=True)
+    clear_load_cache()
     before = api_metrics()["model_rejected_total"]
     start = time.time()
     time.sleep(6)

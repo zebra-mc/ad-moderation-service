@@ -1,16 +1,18 @@
 import json
 import logging
+import math
 from typing import Any
 from uuid import uuid4
 
+from clients.redis import create_client
 from observability.metrics import CACHE_REQUESTS
-from settings import CACHE_PREFIX, REDIS_URL
+from settings import CACHE_PREFIX, MODEL_QUEUE_TIMEOUT_S, MODEL_TIMEOUT_S, REDIS_URL
 from storages.invalidations import CacheInvalidations, CacheUnavailableError, defer_delete
 
 logger = logging.getLogger(__name__)
 CACHE_TTL = 300
-# На время последнего SELECT. Если проверка затянулась, пропускаем запись в кэш.
-FILL_TTL = 5
+# Токен нужен с начала чтения до конца расчета. Запас на получение данных из БД.
+FILL_TTL = math.ceil(MODEL_TIMEOUT_S + MODEL_QUEUE_TIMEOUT_S) + 1
 
 # Проверка токена и запись должны пройти одной командой, без DEL между ними.
 SAVE_IF_CURRENT = """
@@ -42,12 +44,7 @@ class PredictionCache:
 
     def _get_client(self):
         if self._client is None:
-            from redis.asyncio import Redis
-
-            self._client = Redis.from_url(
-                self.url, decode_responses=True,
-                socket_connect_timeout=0.15, socket_timeout=0.15,
-            )
+            self._client = create_client(self.url)
         return self._client
 
     def key(self, key: str) -> str:
@@ -90,14 +87,15 @@ class PredictionCache:
         acquired = await self._call("set", self.key(f"fill:{key}"), token, ex=FILL_TTL, nx=True)
         return token if acquired else None
 
-    async def set(self, key: str, value: Any, *, token: str | None = None) -> None:
+    async def set(self, key: str, value: Any, *, token: str | None = None) -> bool:
         if token is None:
             await self._call("set", self.key(key), json.dumps(value), ex=CACHE_TTL)
-        else:
-            await self._call(
-                "eval", SAVE_IF_CURRENT, 2, self.key(key), self.key(f"fill:{key}"),
-                token, json.dumps(value), CACHE_TTL,
-            )
+            return True
+        saved = await self._call(
+            "eval", SAVE_IF_CURRENT, 2, self.key(key), self.key(f"fill:{key}"),
+            token, json.dumps(value), CACHE_TTL,
+        )
+        return bool(saved)
 
     async def delete(self, *keys: str) -> None:
         if keys:

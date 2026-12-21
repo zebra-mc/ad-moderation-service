@@ -1,8 +1,10 @@
 import asyncio
 import logging
-import os
+from uuid import uuid4
 
-from database import DEFAULT_DATABASE_URL, Database
+from clients.postgres import Database
+from observability.tracing import configure_logging, trace_context
+from settings import database_url
 
 logger = logging.getLogger(__name__)
 CLEANUP_LOCK_ID = 412004
@@ -40,7 +42,7 @@ async def cleanup(database: Database) -> tuple[int, int] | None:
 
 
 async def main() -> int:
-    database = Database(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
+    database = Database(database_url())
     try:
         deleted = await cleanup(database)
         if deleted is not None:
@@ -54,5 +56,6 @@ async def main() -> int:
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    raise SystemExit(asyncio.run(main()))
+    configure_logging("cleanup")
+    with trace_context(str(uuid4())):
+        raise SystemExit(asyncio.run(main()))

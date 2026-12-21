@@ -9,13 +9,13 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response
 from prometheus_client import CONTENT_TYPE_LATEST, generate_latest
 
-from database import DEFAULT_DATABASE_URL, Database, DatabaseUnavailableError
+from clients.postgres import Database, DatabaseUnavailableError
 from observability.metrics import MODEL_CONCURRENCY_LIMIT, MetricsMiddleware
 from observability.tracing import TraceMiddleware, trace_context
 from repositories.moderation import ModerationRepository
 from routers.moderation import router as moderation_router
 from services.moderation import ModelError, ModelRejectedError, ModelTimeoutError, ModerationService
-from settings import REDIS_URL
+from settings import REDIS_URL, database_url as configured_dsn
 from storages.predictions import PredictionCache
 
 logger = logging.getLogger(__name__)
@@ -48,9 +48,7 @@ def create_app(
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
-        dsn = database_url if database_url is not None else os.getenv(
-            "DATABASE_URL", DEFAULT_DATABASE_URL,
-        )
+        dsn = database_url if database_url is not None else configured_dsn()
         database = Database(dsn)
         prediction_cache = cache if cache is not None else PredictionCache(
             os.getenv("REDIS_URL", REDIS_URL), database_url=dsn,

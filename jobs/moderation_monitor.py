@@ -2,9 +2,10 @@ import asyncio
 import json
 import os
 from datetime import datetime, timezone
+from uuid import uuid4
 
-from database import DEFAULT_DATABASE_URL, Database
-from settings import LOGS_DIR
+from clients.postgres import Database
+from settings import LOGS_DIR, database_url
 
 LOG_FILE = LOGS_DIR / "moderation_monitor.log"
 LOCK_FILE = LOGS_DIR / "moderation_monitor.lock"
@@ -38,8 +39,12 @@ async def collect_metrics(database: Database) -> dict:
 
 
 async def check() -> dict:
-    record = {"timestamp": datetime.now(timezone.utc).isoformat()}
-    database = Database(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
+    record = {
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "process": "monitor",
+        "trace_id": str(uuid4()),
+    }
+    database = Database(database_url())
     try:
         record.update(await collect_metrics(database), ok=True)
     except Exception as error:
@@ -52,14 +57,27 @@ async def check() -> dict:
     return record
 
 
-def main() -> int:
-    import fcntl
+def try_lock(file) -> bool:
+    # Блокировка снимается при закрытии файла, в том числе при выходе по ошибке.
+    try:
+        if os.name == "nt":
+            import msvcrt
 
+            file.seek(0)
+            msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (BlockingIOError, PermissionError):
+        return False
+    return True
+
+
+def main() -> int:
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
-    with LOCK_FILE.open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
+    with LOCK_FILE.open("a+b") as lock:
+        if not try_lock(lock):
             return 0
         record = asyncio.run(check())
         with LOG_FILE.open("a", encoding="utf-8") as file:

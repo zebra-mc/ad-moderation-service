@@ -34,6 +34,17 @@ def iso(timestamp):
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="seconds")
 
 
+def clear_load_cache():
+    from redis import Redis
+    from settings import CACHE_PREFIX, REDIS_URL
+
+    ids = json.loads((ROOT / "load/item_ids.json").read_text(encoding="utf-8"))
+    keys = [f"{CACHE_PREFIX}:{prefix}item:{int(i)}" for i in ids for prefix in ("", "fill:")]
+    if keys:
+        with Redis.from_url(REDIS_URL, socket_timeout=5, socket_connect_timeout=2) as redis:
+            redis.delete(*keys)
+
+
 def run(args):
     if not re.fullmatch(r"[A-Za-z0-9_-]+", args.name):
         raise ValueError("Run name: use letters, digits, _ or -")
@@ -50,7 +61,7 @@ def run(args):
     summary.unlink(missing_ok=True)
     measured.unlink(missing_ok=True)
     if args.cold:
-        subprocess.run(["docker", "compose", "exec", "-T", "redis", "redis-cli", "FLUSHALL"], cwd=ROOT, check=True)
+        clear_load_cache()
     start = time.time()
     # Нужен хотя бы один scrape до начала нагрузки и один после ее окончания.
     time.sleep(6)
@@ -97,6 +108,7 @@ def run(args):
     print(json.dumps(data, ensure_ascii=False, indent=2))
     print(f"Grafana range (UTC): {data['start']} - {data['end']}")
     print(f"Saved {measured}")
+    return data
 
 
 def fmt(value, percent=False):
@@ -113,64 +125,86 @@ def replace_section(path, name, text):
     path.write_text(f"{before}{start}\n{text.strip()}\n{end}{after}", encoding="utf-8")
 
 
+def comparable(row):
+    return (not row["dropped"] and not row["unexpected_4xx"] and not row.get("transport_errors")
+            and row["prom_fast_ratio"] is not None and row["prom_availability"] is not None)
+
+
+def meets_targets(row):
+    return (min(row["availability"], row["prom_availability"]) >= .995
+            and min(row["fast_ratio"], row["prom_fast_ratio"]) >= .99)
+
+
+def measurements(rows):
+    rows = sorted(rows, key=lambda r: (r["rate"], r["start"]))
+    lines = [
+        "RPS и задержки измерены в k6. Ошибки включают 5xx и запросы без HTTP-ответа. Доля попаданий и SLI сервера взяты из Prometheus.",
+        "", "| Прогон | RATE | RPS | p50, мс | p95, мс | p99, мс | Ошибки | До 500 мс (k6) | 5xx, шт. | Без ответа, шт. | Cache hit | SLI доступности API | SLI задержки API | Dropped |",
+        "|---|" + "---:|" * 13,
+    ]
+    for r in rows:
+        values = [r["name"], str(r["rate"]), fmt(r["actual_rps"]), fmt(r.get("p50_ms")), fmt(r.get("p95_ms")),
+                  fmt(r.get("p99_ms")), fmt(1-r["availability"], True), fmt(r["fast_ratio"], True),
+                  str(r.get("http_5xx", "n/a")),
+                  str(r.get("transport_errors", "n/a")), fmt(r["cache_hit_ratio"], True),
+                  fmt(r["prom_availability"], True), fmt(r["prom_fast_ratio"], True), str(r["dropped"])]
+        lines.append("| " + " | ".join(values) + " |")
+    lines += ["", "| Прогон | UTC от | UTC до | Пик соединений (из 10) | p95 ожидания БД, мс | Пик CPU, ядра | Пик вызовов модели |",
+              "|---|---|---|---:|---:|---:|---:|"]
+    for r in rows:
+        values = [r["name"], r["start"], r["end"], fmt(r["pool_peak"]), fmt(1000 * r["acquire_p95"] if r["acquire_p95"] is not None else None), fmt(r["cpu_peak"]), fmt(r["model_peak"])]
+        lines.append("| " + " | ".join(values) + " |")
+    lines += ["", "Prometheus опрашивал API раз в 5 секунд. Краткие пики могли попасть между опросами."]
+    excluded = [r["name"] for r in rows if not comparable(r)]
+    if excluded:
+        lines += ["", "В таблице сохранены все результаты. Из оценки предела и сравнения кэша "
+                  "исключены прогоны с транспортными ошибками, 4xx, пропусками k6 или без SLI (" +
+                  ", ".join(excluded) + ")."]
+    valid = [r for r in rows if comparable(r)]
+    cold_runs = [r for r in valid if r["cache_state"] == "cold"]
+    good = [r for r in cold_runs if meets_targets(r)]
+    bad = [r for r in cold_runs if not meets_targets(r)]
+    lines.append("")
+    if good:
+        best = good[-1]
+        lines.append(f"Максимальный RATE холодного прогона с выполнением обеих целей составил "
+                     f"{best['rate']} (фактический RPS {fmt(best['actual_rps'])}, {best['name']}).")
+        if any(r["rate"] <= best["rate"] for r in bad):
+            lines.append("На той же или меньшей нагрузке были нарушения. Устойчивая граница не подтверждена.")
+        bad = [r for r in bad if r["rate"] > best["rate"]]
+        if not bad:
+            lines.append("Верхняя граница производительности пока не установлена.")
+    else:
+        lines.append("В этой серии нет сопоставимого холодного прогона с выполнением обеих целей.")
+    if bad:
+        first = bad[0]
+        failed = []
+        for source, prefix in (("k6", ""), ("Prometheus", "prom_")):
+            if first[prefix + "availability"] < .995:
+                failed.append(f"доступность по {source}")
+            if first[prefix + "fast_ratio"] < .99:
+                failed.append(f"доля быстрых ответов по {source}")
+        lines.append(f"Порог нарушен в прогоне {first['name']}, RATE {first['rate']}, "
+                     f"фактический RPS {fmt(first['actual_rps'])}. Ниже цели " + ", ".join(failed) + ".")
+    for cold in cold_runs:
+        warm = next((r for r in valid if r["rate"] == cold["rate"]
+                     and r["cache_state"] != "cold" and r["start"] >= cold["end"]), None)
+        if warm:
+            lines += ["", f"При {cold['rate']} RPS p95 на холодном и теплом кэше составил "
+                      f"{fmt(cold.get('p95_ms'))} и {fmt(warm.get('p95_ms'))} мс соответственно. "
+                      f"Доля попаданий составила {fmt(cold['cache_hit_ratio'], True)} и "
+                      f"{fmt(warm['cache_hit_ratio'], True)}."]
+            break
+    return lines
+
+
 def report():
     rows = [json.loads(p.read_text(encoding="utf-8")) for p in RESULTS.glob("*.report.json")]
     if not rows:
         raise RuntimeError("No runs in logs/load")
-    rows.sort(key=lambda r: (r["rate"], r["start"]))
-    lines = [
-        "RPS и задержка измерены k6; доля попаданий и SLI на сервере взяты из Prometheus за интервал прогона.",
-        "", "| Прогон | RATE | RPS | p50, мс | p95, мс | p99, мс | Ошибки | Cache hit | SLI доступности API | SLI задержки API | Dropped |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
-    for r in rows:
-        values = [r["name"], str(r["rate"]), fmt(r["actual_rps"]), fmt(r.get("p50_ms")), fmt(r.get("p95_ms")),
-                  fmt(r.get("p99_ms")), fmt(1-r["availability"], True), fmt(r["cache_hit_ratio"], True),
-                  fmt(r["prom_availability"], True), fmt(r["prom_fast_ratio"], True), str(r["dropped"])]
-        lines.append("| " + " | ".join(values) + " |")
-    lines += ["", "| Прогон | UTC от | UTC до | Пик соединений (из 10) | p95 ожидания БД, с | Пик CPU, ядра | Пик вызовов модели |",
-              "|---|---|---|---:|---:|---:|---:|"]
-    for r in rows:
-        values = [r["name"], r["start"], r["end"], fmt(r["pool_peak"]), fmt(r["acquire_p95"]), fmt(r["cpu_peak"]), fmt(r["model_peak"])]
-        lines.append("| " + " | ".join(values) + " |")
-    lines += ["", "Пики оценены по scrape с шагом 5 секунд. Отсутствие сэмпла с 10 соединениями не исключает коротких всплесков."]
-    valid = [r for r in rows if r["dropped"] == 0 and not r["unexpected_4xx"] and r["prom_fast_ratio"] is not None and r["prom_availability"] is not None]
-    good = [r for r in valid if r["availability"] >= .995 and r["fast_ratio"] >= .99 and r["prom_availability"] >= .995 and r["prom_fast_ratio"] >= .99]
-    bad = [r for r in valid if r not in good]
-    lines.append("")
-    if good:
-        best = max(good, key=lambda r: r["rate"])
-        lines.append(f"Наибольший проверенный RATE, при котором оба SLO выполняются: {best['rate']} (фактический RPS {fmt(best['actual_rps'])}, {best['name']}).")
-    if bad:
-        first = min(bad, key=lambda r: r["rate"])
-        lines.append(f"Первый измеренный прогон с нарушением SLO: {first['name']}, RATE {first['rate']}, фактический RPS {fmt(first['actual_rps'])}.")
-    else:
-        lines.append("На проверенных прогонах с достаточным числом VU нарушение SLO пока не найдено. Нужно увеличить RATE.")
-    if any(r["dropped"] for r in rows):
-        lines.append("Прогоны с dropped iterations не используются для оценки предела сервиса: k6 не смог поддержать заданную интенсивность.")
-    # Сравниваем холодный и теплый прогоны только при одинаковом RATE.
-    for cold in (r for r in rows if r["cache_state"] == "cold"):
-        warm = next((r for r in rows if r["rate"] == cold["rate"] and r["name"].startswith("warm") and r["start"] >= cold["end"]), None)
-        if warm:
-            lines += ["", f"Холодный и теплый прогоны при RATE={cold['rate']}: p95 {fmt(cold.get('p95_ms'))} и {fmt(warm.get('p95_ms'))} мс; cache hit ratio {fmt(cold['cache_hit_ratio'], True)} и {fmt(warm['cache_hit_ratio'], True)}."]
-            break
-    replace_section(ROOT / "README.md", "hw6-results", "\n".join(lines))
-    baseline = min(good or valid or rows, key=lambda r: r["rate"])
-    rps = baseline["actual_rps"]
-    total = rps * 30 * 24 * 3600
-    replace_section(ROOT / "SLO.md", "load-budget", f"""
-Базовый измеренный прогон: `{baseline['name']}`, RATE={baseline['rate']}, фактический RPS={fmt(rps)}.
-При таком постоянном трафике за 30 дней получится около {round(total)} запросов.
-Бюджет доступности: {math.floor(total * .005)} ответов 5xx; бюджет задержки: {math.floor(total * .01)} медленных ответов.
-В этом прогоне p99 по k6 составил {fmt(baseline.get('p99_ms'))} мс, доля быстрых ответов по Prometheus {fmt(baseline['prom_fast_ratio'], True)}.
-{"Порог 500 мс оставляем: базовый прогон укладывается в оба SLO." if baseline in good else "Базовый прогон не подтвердил оба SLO. Нужно проверить настройки и обосновать порог по результатам измерений."}
-""")
-    readme = ROOT / "README.md"
-    if (ROOT / "docs/hw6-alert.png").is_file():
-        replace_section(readme, "hw6-alert-evidence", "![Алерт в состоянии firing](docs/hw6-alert.png)")
-    if all((ROOT / path).is_file() for path in ("docs/hw6-dashboard.png", "docs/hw6-saturation.png")):
-        replace_section(readme, "hw6-dashboard-evidence", "![Дашборд при нагрузке](docs/hw6-dashboard.png)\n\n![График насыщения](docs/hw6-saturation.png)")
-    print("Updated README.md and SLO.md with measured results")
+    path = RESULTS / "report.md"
+    path.write_text("\n".join(measurements(rows)) + "\n", encoding="utf-8")
+    print(f"Saved {path}")
 
 
 def main():
@@ -178,7 +212,7 @@ def main():
     parser.add_argument("--name")
     parser.add_argument("--rate", type=int, default=30)
     parser.add_argument("--duration", default="90s")
-    parser.add_argument("--cold", action="store_true", help="FLUSHALL only in the local project's Redis")
+    parser.add_argument("--cold", action="store_true", help="Clear cached predictions for the seed items")
     parser.add_argument("--pre-allocated-vus", type=int)
     parser.add_argument("--max-vus", type=int)
     parser.add_argument("--report", action="store_true")

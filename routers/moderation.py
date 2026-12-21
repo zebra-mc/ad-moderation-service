@@ -18,6 +18,12 @@ def get_moderation_service(request: Request) -> ModerationService:
 
 
 def validate_single_item_id(request: Request) -> None:
+    for key in request.query_params:
+        if key != "item_id":
+            raise HTTPException(
+                status_code=400,
+                detail=[{"type": "extra_forbidden", "loc": ["query", key], "msg": "Unexpected parameter"}],
+            )
     if len(request.query_params.getlist("item_id")) > 1:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,

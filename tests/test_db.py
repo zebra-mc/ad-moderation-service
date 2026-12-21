@@ -26,7 +26,7 @@ async def test_create_item(db_connection, create_ad):
     ad = await create_ad(is_verified_seller=True, images_qty=2)
     repository = ItemRepository(db_connection)
 
-    row = await db_connection.fetchrow("SELECT * FROM items WHERE id = $1", ad["item_id"])
+    row = await db_connection.fetchrow("SELECT * FROM advertisements WHERE id = $1", ad["item_id"])
     assert ad["item_id"] > 0
     assert dict(row) == {
         "id": ad["item_id"],
@@ -133,5 +133,5 @@ async def test_delete_user_cascades_items(db_connection, create_ad):
         **unrelated_ad,
     )
     assert await db_connection.fetchval(
-        "SELECT count(*) FROM items WHERE seller_id = $1", ad["seller_id"],
+        "SELECT count(*) FROM advertisements WHERE seller_id = $1", ad["seller_id"],
     ) == 0

@@ -7,7 +7,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from fastapi.testclient import TestClient
 
-from database import Database
+from clients.postgres import Database
 from main import create_app
 
 TEST_DSN = "postgresql://postgres:postgres@localhost:5436/hw_test"
@@ -25,7 +25,8 @@ def fake_pool(monkeypatch):
         finally:
             release()
 
-    pool = SimpleNamespace(acquire=Mock(side_effect=acquire), close=AsyncMock())
+    pool = SimpleNamespace(acquire=Mock(side_effect=acquire), close=AsyncMock(),
+                           get_size=lambda: 1, get_idle_size=lambda: 1)
 
     async def create_pool(**kwargs):
         # Даем другим задачам возможность попытаться создать пул одновременно.
@@ -117,8 +118,8 @@ def test_app_lifespan_reuses_and_closes_pool(fake_pool, valid_ad, monkeypatch, m
 
         fake_pool.create.assert_awaited_once()
         assert fake_pool.create.await_args.kwargs["dsn"] == TEST_DSN
-        assert fake_pool.conn.fetchrow.await_count == 4
-        assert fake_pool.release.call_count == 4
+        assert fake_pool.conn.fetchrow.await_count == 2
+        assert fake_pool.release.call_count == 2
         fake_pool.pool.close.assert_not_awaited()
 
     fake_pool.pool.close.assert_awaited_once()

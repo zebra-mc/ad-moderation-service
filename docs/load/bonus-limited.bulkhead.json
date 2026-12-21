@@ -1,0 +1,76 @@
+{
+  "rate": 400,
+  "overload_seconds": 90,
+  "recovery_rate": 30,
+  "recovery_seconds": 60,
+  "dropped": 0,
+  "overload": {
+    "requests": 36001,
+    "rps": 400.0111111111111,
+    "success_ratio": 0.899447237576734,
+    "fast_ratio": 0.9704174884030999,
+    "rejected": 3464,
+    "success_p99_ms": 363.0438258000004
+  },
+  "recovery": {
+    "requests": 1800,
+    "rps": 30,
+    "success_ratio": 1,
+    "fast_ratio": 1,
+    "rejected": 0,
+    "success_p99_ms": 9.89441744
+  },
+  "recovery_windows": [
+    {
+      "from_s": 0,
+      "to_s": 10,
+      "requests": 300,
+      "success_ratio": 1,
+      "fast_ratio": 1
+    },
+    {
+      "from_s": 10,
+      "to_s": 20,
+      "requests": 300,
+      "success_ratio": 1,
+      "fast_ratio": 1
+    },
+    {
+      "from_s": 20,
+      "to_s": 30,
+      "requests": 300,
+      "success_ratio": 1,
+      "fast_ratio": 1
+    },
+    {
+      "from_s": 30,
+      "to_s": 40,
+      "requests": 300,
+      "success_ratio": 1,
+      "fast_ratio": 1
+    },
+    {
+      "from_s": 40,
+      "to_s": 50,
+      "requests": 300,
+      "success_ratio": 1,
+      "fast_ratio": 1
+    },
+    {
+      "from_s": 50,
+      "to_s": 60,
+      "requests": 300,
+      "success_ratio": 1,
+      "fast_ratio": 1
+    }
+  ],
+  "limit": 8,
+  "start": "2026-12-20T10:29:29+00:00",
+  "end": "2026-12-20T10:32:16+00:00",
+  "exit_code": 0,
+  "pre_allocated_vus": 600,
+  "max_vus": 1200,
+  "model_rejected_total_delta": 3464.0,
+  "model_peak": 8.0,
+  "recovery_within_s": 10
+}

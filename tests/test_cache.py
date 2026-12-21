@@ -52,7 +52,7 @@ async def test_item_cache_miss(repository, valid_ad, value):
 
     assert await repo.get_item(valid_ad["item_id"], predict) is value
     repo.cache.get.assert_awaited_once_with(f"item:{valid_ad['item_id']}")
-    assert conn.fetchrow.await_count == 2
+    conn.fetchrow.assert_awaited_once()
     predict.assert_awaited_once_with(PredictionData(**valid_ad))
     repo.cache.set.assert_awaited_once_with(f"item:{valid_ad['item_id']}", value, token="fill-token")
 
@@ -106,11 +106,11 @@ async def test_cache_unavailable_reads_database(repository):
     task = {"task_id": 7, "status": "completed", "is_violation": True, "error_message": None}
     conn.fetchrow.return_value = task
     repo.cache.get.side_effect = CacheUnavailableError("redis offline")
-    repo.cache.set.side_effect = CacheUnavailableError("redis offline")
 
     assert await repo.get_task(7) == task
     conn.fetchrow.assert_awaited_once()
-    repo.cache.set.assert_awaited_once_with("task:7", task, token="fill-token")
+    repo.cache.begin_fill.assert_not_awaited()
+    repo.cache.set.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -152,13 +152,13 @@ async def test_storage_uses_json_and_ttl():
 async def test_prediction_delay(valid_ad, mock_cache, no_model_delay, monkeypatch):
     from services import moderation
 
-    random_delay = Mock(return_value=4.2)
+    random_delay = Mock(return_value=0.2)
     monkeypatch.setattr(moderation.random, "uniform", random_delay)
     service = ModerationService(ModerationRepository(), Mock(), mock_cache)
 
     assert await service.predict_with_delay(PredictionData(**valid_ad)) is False
-    random_delay.assert_called_once_with(0.1, 6.0)
-    no_model_delay.assert_awaited_once_with(4.2)
+    random_delay.assert_called_once_with(0.05, 0.3)
+    no_model_delay.assert_awaited_once_with(0.2)
 
 
 @pytest.mark.asyncio
@@ -171,5 +171,29 @@ async def test_seller_change_invalidates_item_cache(repository):
 
     assert await UserRepository(conn).set_verified(10, True, repo.cache) is True
     conn.execute.assert_awaited_once_with("UPDATE users SET is_verified = $2 WHERE id = $1", 10, True)
-    conn.fetch.assert_awaited_once_with("SELECT id FROM items WHERE seller_id = $1", 10)
+    conn.fetch.assert_awaited_once_with("SELECT id FROM advertisements WHERE seller_id = $1", 10)
     repo.cache.delete.assert_awaited_once_with("item:2", "item:3")
+
+
+@pytest.mark.asyncio
+async def test_invalid_cached_task_falls_back_to_db(repository):
+    repo, conn = repository
+    repo.cache.get.return_value = {"task_id": 7, "status": "incomplete"}
+    expected = {"task_id": 7, "status": "pending", "is_violation": None, "error_message": None}
+    conn.fetchrow.return_value = expected
+
+    assert await repo.get_task(7) == expected
+    conn.fetchrow.assert_awaited_once()
+    repo.cache.set.assert_awaited_once_with("task:7", expected, token="fill-token")
+
+
+@pytest.mark.asyncio
+async def test_no_second_redis_call_on_failed_read(repository, valid_ad):
+    repo, conn = repository
+    repo.cache.get.side_effect = CacheUnavailableError("redis offline")
+    conn.fetchrow.return_value = valid_ad
+
+    assert await repo.get_item(valid_ad["item_id"], AsyncMock(return_value=False)) is False
+    conn.fetchrow.assert_awaited_once()
+    repo.cache.begin_fill.assert_not_awaited()
+    repo.cache.set.assert_not_awaited()

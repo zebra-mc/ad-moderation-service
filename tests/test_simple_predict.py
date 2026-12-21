@@ -88,3 +88,12 @@ def test_simple_predict_rejects_duplicate_item_id(client, params, mock_moderatio
     assert response.status_code == 400
     assert response.json()["detail"][0]["loc"] == ["query", "item_id"]
     mock_moderation_service.simple_predict.assert_not_awaited()
+
+
+@pytest.mark.parametrize("method, path", [("GET", "/simple_predict"), ("POST", "/close")])
+def test_unexpected_query_parameter(client, mock_moderation_service, method, path):
+    response = client.request(method, path, params={"item_id": 1, "seller_id": 2})
+    assert response.status_code == 400
+    assert response.json()["detail"][0]["loc"] == ["query", "seller_id"]
+    mock_moderation_service.simple_predict.assert_not_awaited()
+    mock_moderation_service.close.assert_not_awaited()

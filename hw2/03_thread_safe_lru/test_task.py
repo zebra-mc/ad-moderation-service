@@ -128,7 +128,7 @@ def test_get_missing_does_not_touch_recency() -> None:
     cache.put("A", 1)
     cache.put("B", 2)
     assert cache.get("nope") is None
-    # порядок не сдвинулся: A всё ещё LRU
+    # порядок не сдвинулся: A все еще LRU
     cache.put("C", 3)
     assert "A" not in cache
     assert "B" in cache

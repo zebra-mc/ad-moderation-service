@@ -58,8 +58,8 @@ def audit_file(tmp_path, monkeypatch):
 def no_model_delay(monkeypatch):
     delay = AsyncMock()
     monkeypatch.setattr(moderation, "model_sleep", delay)
-    monkeypatch.setattr(moderation, "MODEL_DELAY_MIN_S", 0.1)
-    monkeypatch.setattr(moderation, "MODEL_DELAY_MAX_S", 6.0)
+    monkeypatch.setattr(moderation, "MODEL_DELAY_MIN_S", 0.05)
+    monkeypatch.setattr(moderation, "MODEL_DELAY_MAX_S", 0.3)
     monkeypatch.setattr(moderation, "MODEL_FAILURE_RATE", 0.0)
     monkeypatch.setattr(moderation, "MODEL_TIMEOUT_S", 3.0)
     monkeypatch.setattr(moderation, "MODEL_MAX_CONCURRENCY", 0)
@@ -165,5 +165,5 @@ async def async_client(integration_app):
 @pytest_asyncio.fixture
 async def missing_item_id(db_connection, create_ad):
     ad = await create_ad()
-    await db_connection.execute("DELETE FROM items WHERE id = $1", ad["item_id"])
+    await db_connection.execute("DELETE FROM advertisements WHERE id = $1", ad["item_id"])
     return ad["item_id"]

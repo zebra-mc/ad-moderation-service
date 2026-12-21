@@ -148,7 +148,7 @@ async def test_close_removes_predictions(async_client, integration_app, db_conne
         response = await async_client.post("/close", params=params)
         assert response.status_code == 200
         assert response.json() == {"item_id": item_id, "is_closed": True}
-    assert await db_connection.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id) is True
+    assert await db_connection.fetchval("SELECT is_closed FROM advertisements WHERE id = $1", item_id) is True
     assert await db_connection.fetchval("SELECT count(*) FROM moderation_results WHERE item_id = $1", item_id) == 0
     assert await redis_cache.get(f"item:{item_id}") is None
     for task_id in task_ids:
@@ -163,7 +163,7 @@ async def test_close_removes_predictions(async_client, integration_app, db_conne
     assert await db_connection.fetchval("SELECT count(*) FROM moderation_results WHERE item_id = $1", item_id) == 0
     assert await redis_cache.get(f"task:{task_ids[2]}") is None
 
-    assert await db_connection.fetchval("SELECT is_closed FROM items WHERE id = $1", other_id) is False
+    assert await db_connection.fetchval("SELECT is_closed FROM advertisements WHERE id = $1", other_id) is False
     assert await redis_cache.get(f"item:{other_id}") is True
     assert await redis_cache.get(f"task:{other_task}") is not None
     assert (await async_client.get(f"/moderation_result/{other_task}")).status_code == 200
@@ -191,7 +191,7 @@ async def test_close_when_redis_delete_fails(async_client, db_connection, modera
         assert await raw.exists(redis_cache.key(f"item:{item_id}"))
         assert (await async_client.get("/simple_predict", params=params)).status_code == 404
 
-    assert await db_connection.fetchval("SELECT is_closed FROM items WHERE id = $1", item_id)
+    assert await db_connection.fetchval("SELECT is_closed FROM advertisements WHERE id = $1", item_id)
     assert await db_connection.fetchval("SELECT id FROM moderation_results WHERE id = $1", task_id) is None
     pending = "SELECT keys FROM cache_invalidations WHERE prefix = $1"
     assert await db_connection.fetchval(pending, redis_cache.prefix) == [f"item:{item_id}", f"task:{task_id}"]
@@ -235,11 +235,11 @@ async def test_close_between_select_and_cache_write(async_client, create_ad, red
     async def close_then_save(key, value, *, token):
         response = await asyncio.wait_for(async_client.post("/close", params=params), timeout=2)
         assert response.status_code == 200
-        await save(key, value, token=token)
+        return await save(key, value, token=token)
 
     monkeypatch.setattr(redis_cache, "set", close_then_save)
     response = await async_client.get("/simple_predict", params=params)
-    assert response.status_code == 200
+    assert response.status_code == 404
     assert await redis_cache.get(f"item:{item_id}") is None
     assert (await async_client.get("/simple_predict", params=params)).status_code == 404
 
@@ -289,3 +289,24 @@ async def test_old_get_cannot_bypass_concurrent_recovery(async_client, create_ad
         release.set()
         result = await first
     assert result.status_code == 404
+
+
+async def test_seller_verified_while_model_runs(
+    integration_app, async_client, db_connection, redis_cache, create_ad, monkeypatch,
+):
+    ad = await create_ad(images_qty=0)
+    service = integration_app.state.moderation_service
+    calls = []
+
+    async def predict(data):
+        calls.append(data.is_verified_seller)
+        if len(calls) == 1:
+            await UserRepository(db_connection).set_verified(ad["seller_id"], True, redis_cache)
+        return service.predict(data)
+
+    monkeypatch.setattr(service, "predict_with_delay", predict)
+    response = await async_client.get("/simple_predict", params={"item_id": ad["item_id"]})
+    assert response.status_code == 200
+    assert response.json() is False
+    assert calls == [False, True]
+    assert await redis_cache.get(f"item:{ad['item_id']}") is False

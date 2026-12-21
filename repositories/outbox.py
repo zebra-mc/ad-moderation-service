@@ -23,6 +23,12 @@ class OutboxRepository:
             event_id, topic, key, json.dumps(payload, ensure_ascii=False), trace_id.get() or str(event_id),
         )
 
+    async def get_payload(self, event_id: UUID) -> dict | None:
+        payload = await self.conn.fetchval(
+            "SELECT payload FROM outbox WHERE event_id = $1", event_id,
+        )
+        return json.loads(payload) if payload is not None else None
+
     async def select_unpublished_for_update(self, limit: int):
         return await self.conn.fetch(
             """

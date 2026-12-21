@@ -5,7 +5,7 @@
 другой task'и (аналог `result = await task` в реальном asyncio).
 Условие - в README.md.
 
-Что даётся:
+Что дается:
 - `Sleep` syscall, `sleep(duration)` helper (`yield from sleep(...)`).
 - `Scheduler` с `create_task`, `run`, sleep-механикой.
 - Global `_current` scheduler + публичный `create_task`/`run` API.
@@ -41,7 +41,7 @@ _current: "Scheduler | None" = None
 
 class Scheduler:
     def __init__(self) -> None:
-        # ready: (tid, task, send_value) - send_value отдаётся task.send()
+        # ready: (tid, task, send_value) - send_value отдается task.send()
         self.ready: deque[tuple[int, Task, Any]] = deque()
         self.sleeping: list[tuple[float, int, Task]] = []
         # results: tid завершенной задачи -> ее результат
@@ -142,5 +142,5 @@ def await_task(tid: int) -> Task:
 
 
 def run(main: Task) -> None:
-    """Аналог asyncio.run(). Создаёт scheduler, запускает main до завершения."""
+    """Аналог asyncio.run(). Создает scheduler, запускает main до завершения."""
     Scheduler().run(main)

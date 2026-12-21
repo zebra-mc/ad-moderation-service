@@ -1,6 +1,7 @@
 import asyncio
 import logging
 
+from clients.postgres import open_listener
 from settings import DB_CONNECT_TIMEOUT_S
 
 logger = logging.getLogger(__name__)
@@ -47,9 +48,7 @@ class CacheInvalidations:
             try:
                 async with asyncio.timeout(DB_CONNECT_TIMEOUT_S):
                     if self.conn is None or self.conn.is_closed():
-                        import asyncpg
-
-                        self.conn = await asyncpg.connect(self.dsn, timeout=DB_CONNECT_TIMEOUT_S)
+                        self.conn = await open_listener(self.dsn)
                         # Сначала LISTEN, потом проверка пропущенных за время простоя записей.
                         await self.conn.add_listener(CHANNEL, self._notify)
                     self.pending = False

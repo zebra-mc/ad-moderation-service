@@ -35,7 +35,7 @@ def run(item_id):
             raise RuntimeError("Unexpected async_predict response")
         task = json.load(response)
     task_id = task["task_id"]
-    print(f"X-Request-ID: {trace}; task_id: {task_id}")
+    print(f"X-Request-ID: {trace}  task_id: {task_id}")
     deadline = time.monotonic() + 45
     while time.monotonic() < deadline:
         with urlopen(f"{API}/moderation_result/{task_id}", timeout=5) as response:
@@ -53,21 +53,24 @@ def run(item_id):
         time.sleep(0.5)
     else:
         raise RuntimeError(f"Trace {trace}: task or logs are incomplete. Check all three processes")
-    lines = ["Фактический запрос (PowerShell):", "", "```powershell",
+    save_trace(trace, item_id, task, result, logs)
+
+
+def save_trace(trace, item_id, task, result, logs):
+    lines = ["Этот запрос можно повторить в PowerShell", "", "```powershell",
              f'$trace = "{trace}"',
              f'Invoke-RestMethod -Method Post "{API}/async_predict" `',
              '    -Headers @{"X-Request-ID"=$trace} -ContentType "application/json" `',
              f'    -Body \'{{"item_id":{item_id}}}\'', "```", "",
              f"HTTP 202, `X-Request-ID: {trace}`.", "", "```json", json.dumps(task), "```", "",
-             "После обработки:", "", "```json", json.dumps(result, ensure_ascii=False), "```", "",
-             "Поиск по этому ID:", "", "```powershell",
+             "Результат модерации", "", "```json", json.dumps(result, ensure_ascii=False), "```", "",
+             "Поиск по ID", "", "```powershell",
              "Select-String -Path logs/api.jsonl,logs/relay.jsonl,logs/worker.jsonl -SimpleMatch -Pattern $trace", "```", "",
-             "Строки из логов:", "", "```jsonl"]
+             "Записи API, relay и воркера", "", "```jsonl"]
     for p in ("api", "relay", "worker"):
         lines.extend(logs[p])
     lines += ["```"]
     replace_section(ROOT / "README.md", "hw6-trace-evidence", "\n".join(lines))
-    print("\n".join(lines))
     print("Updated trace evidence in README.md")
 
 

@@ -1,9 +1,9 @@
 import asyncio
 import json
-import os
 from pathlib import Path
 
-from database import DEFAULT_DATABASE_URL, Database
+from clients.postgres import Database
+from settings import database_url
 
 COUNT = 1000
 DESCRIPTION = "HW6 load test"
@@ -11,7 +11,7 @@ IDS_FILE = Path(__file__).resolve().parents[1] / "load" / "item_ids.json"
 
 
 async def main():
-    database = Database(os.getenv("DATABASE_URL", DEFAULT_DATABASE_URL))
+    database = Database(database_url())
     try:
         async with database.get_connection() as conn:
             async with conn.transaction():
@@ -24,7 +24,7 @@ async def main():
                         "INSERT INTO users (first_name, last_name, is_verified) VALUES ('load-test', 'hw6', false) RETURNING id",
                     )
                 rows = await conn.fetch(
-                    "SELECT id FROM items WHERE seller_id = $1 AND description = $2 AND NOT is_closed ORDER BY id LIMIT $3",
+                    "SELECT id FROM advertisements WHERE seller_id = $1 AND description = $2 AND NOT is_closed ORDER BY id LIMIT $3",
                     seller_id, DESCRIPTION, COUNT,
                 )
                 ids = [row["id"] for row in rows]
@@ -32,7 +32,7 @@ async def main():
                 if missing:
                     rows = await conn.fetch(
                         """
-                        INSERT INTO items (seller_id, name, description, category, images_qty)
+                        INSERT INTO advertisements (seller_id, name, description, category, images_qty)
                         SELECT $1, 'Load item ' || n, $2, 1, n % 2
                         FROM generate_series(1, $3::int) AS n
                         RETURNING id

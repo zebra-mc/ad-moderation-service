@@ -37,6 +37,13 @@ def test_async_predict_accepted(client, mock_tasks, item_id):
     mock_tasks.predict_with_delay.assert_not_awaited()
 
 
+def test_async_predict_rejects_extra_fields(client, mock_tasks):
+    response = client.post("/async_predict", json={"item_id": 1, "task_id": 5})
+    assert response.status_code == 400
+    assert response.json()["detail"][0]["loc"] == ["body", "task_id"]
+    mock_tasks.async_predict.assert_not_awaited()
+
+
 def test_async_predict_not_found(client, mock_tasks):
     mock_tasks.async_predict.side_effect = ItemNotFoundError
     response = client.post("/async_predict", json={"item_id": 1})
