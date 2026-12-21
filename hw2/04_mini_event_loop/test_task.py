@@ -3,7 +3,7 @@
 Проверяют что твой AwaitTask/await_task:
 - работает как await task в asyncio (блок до completion, возврат результата);
 - не polling'ует (проверяется через wall-clock);
-- корректно обрабатывает уже завершенные task'и (fast path);
+- корректно обрабатывает уже завершённые task'и (fast path);
 - ловит deadlock;
 - позволяет multiple waiter'ов на одну task'у.
 """
@@ -97,7 +97,7 @@ def test_await_already_finished_returns_immediately() -> None:
 
     def main() -> Task:
         tid = create_task(quick())
-        # даем quick() шанс завершиться до нашего await'а
+        # даём quick() шанс завершиться до нашего await'а
         yield from sleep(0.05)
         # теперь его result уже в scheduler'е
         result = yield from await_task(tid)
@@ -136,7 +136,7 @@ def test_multiple_waiters_on_same_task() -> None:
 
 
 def test_deadlock_detection() -> None:
-    """Если task ждет tid'а которого нет и не запланирован - deadlock."""
+    """Если task ждёт tid'а которого нет и не запланирован - deadlock."""
 
     def main() -> Task:
         # await'им несуществующего tid'а - scheduler повесится, но должен
@@ -148,7 +148,7 @@ def test_deadlock_detection() -> None:
 
 
 def test_await_chain() -> None:
-    """A await'ит B, B await'ит C. Результат течет через цепочку."""
+    """A await'ит B, B await'ит C. Результат течёт через цепочку."""
 
     def c() -> Task:
         yield from sleep(0.02)

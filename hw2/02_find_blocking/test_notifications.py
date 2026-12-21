@@ -28,7 +28,7 @@ def test_notify_all_is_concurrent() -> None:
 
 
 def test_event_loop_not_blocked() -> None:
-    """Пока идет рассылка, другие корутины должны продолжать работать."""
+    """Пока идёт рассылка, другие корутины должны продолжать работать."""
     ticks = 0
 
     async def ticker() -> None:
