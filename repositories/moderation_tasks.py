@@ -33,11 +33,16 @@ class ModerationTaskRepository:
             task_id,
         )
 
-    async def get_state(self, task_id: int, *, for_update: bool = False):
+    async def get_state(self, task_id: int, event_id: UUID, *, for_update: bool = False):
         return await self.conn.fetchrow(
-            "SELECT item_id, status FROM moderation_results WHERE id = $1"
-            + (" FOR UPDATE" if for_update else ""),
-            task_id,
+            """
+            SELECT m.item_id, m.status
+            FROM moderation_results AS m
+            JOIN outbox AS o ON o.payload->>'task_id' = m.id::text
+                            AND o.payload->>'item_id' = m.item_id::text
+            WHERE m.id = $1 AND o.event_id = $2
+            """ + (" FOR UPDATE OF m" if for_update else ""),
+            task_id, event_id,
         )
 
     async def is_processed(self, event_id: UUID) -> bool:

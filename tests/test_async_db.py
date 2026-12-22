@@ -344,6 +344,48 @@ async def test_worker_invalid_event(db_connection, async_client, task, worker_de
     await assert_failed(deps, async_client, db_connection, task, "PermanentModerationError", result["error_message"], 1)
 
 
+@pytest.mark.parametrize("case", ["missing_id", "unknown_id", "other_task", "other_item"])
+async def test_unrelated_message_leaves_task_pending(
+    db_connection, async_client, task, worker_dependencies, monkeypatch, case,
+):
+    deps = worker_dependencies
+    predict = AsyncMock(return_value=False)
+    monkeypatch.setattr(deps.service, "predict_item", predict)
+    body = task.payload.copy()
+    if case == "missing_id":
+        del body["event_id"]
+    elif case == "unknown_id":
+        body["event_id"] = str(uuid4())
+    elif case == "other_task":
+        # Другая настоящая задача того же объявления.
+        response = await async_client.post("/async_predict", json={"item_id": task.item_id})
+        body["task_id"] = response.json()["task_id"]
+    else:
+        body["item_id"] += 1
+
+    original = task.msg.value
+    task.msg.value = json.dumps(body).encode()
+    await consume(deps, task)
+    assert_commit(deps, task)
+    predict.assert_not_awaited()
+    deps.producer.send_and_wait.assert_awaited_once()
+    assert deps.producer.send_and_wait.await_args.args == (MODERATION_DLQ_TOPIC,)
+    assert (await get_result(async_client, task.id))["status"] == "pending"
+    if case == "other_task":
+        assert (await get_result(async_client, body["task_id"]))["status"] == "pending"
+    assert not await db_connection.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)", task.row["event_id"],
+    )
+
+    task.msg.value = original
+    task.msg.offset += 1
+    await consume(deps, task)
+    assert_commit(deps, task, count=2)
+    predict.assert_awaited_once_with(task.item_id)
+    assert (await get_result(async_client, task.id))["status"] == "completed"
+    await assert_processed(db_connection, task)
+
+
 async def test_monitor_metrics(isolated_database, db_connection):
     empty = await monitor.collect_metrics(isolated_database)
     assert empty == {

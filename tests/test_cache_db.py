@@ -9,6 +9,7 @@ from prometheus_client import REGISTRY
 from jobs import moderation_worker as worker
 from repositories.moderation_tasks import ModerationTaskRepository
 from repositories.users import UserRepository
+from services.moderation import ModelRejectedError
 from settings import MODERATION_TOPIC
 from storages import predictions
 
@@ -66,6 +67,36 @@ async def test_simple_predict_uses_redis(async_client, integration_app, create_a
     assert response.json() is expected
     connection.assert_not_called()
     predict.assert_awaited_once()
+
+
+async def test_cache_filled_on_first_retry_after_503(
+    async_client, integration_app, create_ad, redis_cache, monkeypatch,
+):
+    item_id = (await create_ad())["item_id"]
+    path = f"/simple_predict?item_id={item_id}"
+    predict = AsyncMock(side_effect=[ModelRejectedError("busy"), False])
+    monkeypatch.setattr(integration_app.state.moderation_service, "predict_with_delay", predict)
+
+    rejected = await async_client.get(path)
+    assert rejected.status_code == 503
+    assert rejected.headers["Retry-After"] == "1"
+    assert not await redis_cache._get_client().exists(redis_cache.key(f"fill:item:{item_id}"))
+    assert (await async_client.get(path)).json() is False
+    assert await redis_cache.get(f"item:{item_id}") is False
+    assert (await async_client.get(path)).json() is False
+    assert predict.await_count == 2
+
+
+async def test_old_request_cannot_release_another_token(redis_cache):
+    key = "item:42"
+    old = await redis_cache.begin_fill(key)
+    await redis_cache.delete(key)
+    current = await redis_cache.begin_fill(key)
+    assert current and old and current != old
+    await redis_cache.release_fill(key, old)
+    assert await redis_cache.set(key, False, token=current)
+    await redis_cache.release_fill(key, old)
+    assert await redis_cache.get(key) is False
 
 
 @pytest_asyncio.fixture

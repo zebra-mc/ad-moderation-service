@@ -59,6 +59,21 @@ async def test_cleanup_retention(cleanup_data, db_connection, integration_app):
         await other.fetchval("SELECT pg_advisory_unlock($1::bigint)", CLEANUP_LOCK_ID)
 
 
+async def test_cleanup_keeps_event_until_task_finishes(cleanup_data, db_connection):
+    database, ids = cleanup_data
+    await db_connection.execute(
+        "CREATE TEMP TABLE moderation_results (LIKE public.moderation_results INCLUDING ALL) ON COMMIT DROP"
+    )
+    task_id = await db_connection.fetchval("INSERT INTO moderation_results (item_id) VALUES (1) RETURNING id")
+    await db_connection.execute(
+        "UPDATE outbox SET payload = jsonb_build_object('task_id', $1::bigint) WHERE event_id = $2",
+        task_id, ids[0],
+    )
+    assert await cleanup(database) == (0, 1)
+    await db_connection.execute("UPDATE moderation_results SET status = 'completed' WHERE id = $1", task_id)
+    assert await cleanup(database) == (1, 0)
+
+
 async def test_cleanup_skips_when_other_session_holds_lock(cleanup_data, db_connection, integration_app):
     database, ids = cleanup_data
     async with integration_app.state.database.get_connection() as other:

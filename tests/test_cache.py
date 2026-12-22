@@ -1,3 +1,4 @@
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, Mock
@@ -8,7 +9,7 @@ from domain import PredictionData
 from repositories.moderation import ModerationRepository
 from repositories.predictions import PredictionRepository
 from repositories.moderation_tasks import ModerationTaskRepository
-from services.moderation import ModerationService
+from services.moderation import ModelRejectedError, ModelTimeoutError, ModerationService
 from storages.predictions import CACHE_TTL, CacheUnavailableError, PredictionCache
 
 
@@ -55,6 +56,7 @@ async def test_item_cache_miss(repository, valid_ad, value):
     conn.fetchrow.assert_awaited_once()
     predict.assert_awaited_once_with(PredictionData(**valid_ad))
     repo.cache.set.assert_awaited_once_with(f"item:{valid_ad['item_id']}", value, token="fill-token")
+    repo.cache.release_fill.assert_not_awaited()
 
 
 @pytest.fixture(params=[
@@ -98,6 +100,50 @@ async def test_missing_results_not_cached(repository):
     assert await repo.get_item(1, predict) is None
     predict.assert_not_awaited()
     repo.cache.set.assert_not_awaited()
+    assert [call.args for call in repo.cache.release_fill.await_args_list] == [
+        ("task:1", "fill-token"), ("item:1", "fill-token"),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", [ModelRejectedError, ModelTimeoutError, asyncio.CancelledError])
+async def test_model_failure_releases_fill_token(repository, valid_ad, error):
+    repo, conn = repository
+    conn.fetchrow.return_value = valid_ad
+    predict = AsyncMock(side_effect=error())
+    with pytest.raises(error):
+        await repo.get_item(100, predict)
+    repo.cache.release_fill.assert_awaited_once_with("item:100", "fill-token")
+    repo.cache.set.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_release_failure_does_not_mask_model_error(repository, valid_ad):
+    repo, conn = repository
+    conn.fetchrow.return_value = valid_ad
+    repo.cache.release_fill.side_effect = CacheUnavailableError("redis offline")
+    with pytest.raises(ModelRejectedError):
+        await repo.get_item(100, AsyncMock(side_effect=ModelRejectedError()))
+    repo.cache.release_fill.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_no_release_without_token(repository, valid_ad):
+    repo, conn = repository
+    conn.fetchrow.return_value = valid_ad
+    repo.cache.begin_fill.return_value = None
+    with pytest.raises(ModelRejectedError):
+        await repo.get_item(100, AsyncMock(side_effect=ModelRejectedError()))
+    repo.cache.release_fill.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_db_failure_releases_task_token(repository):
+    repo, conn = repository
+    conn.fetchrow.side_effect = TimeoutError()
+    with pytest.raises(TimeoutError):
+        await repo.get_task(7)
+    repo.cache.release_fill.assert_awaited_once_with("task:7", "fill-token")
 
 
 @pytest.mark.asyncio

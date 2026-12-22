@@ -24,6 +24,13 @@ redis.call('DEL', KEYS[2])
 return 1
 """
 
+RELEASE_IF_CURRENT = """
+if redis.call('GET', KEYS[1]) == ARGV[1] then
+    return redis.call('DEL', KEYS[1])
+end
+return 0
+"""
+
 
 async def invalidate(conn, cache, *keys):
     if not keys:
@@ -86,6 +93,10 @@ class PredictionCache:
         token = uuid4().hex
         acquired = await self._call("set", self.key(f"fill:{key}"), token, ex=FILL_TTL, nx=True)
         return token if acquired else None
+
+    async def release_fill(self, key: str, token: str) -> None:
+        # После инвалидации или истечения TTL у ключа уже может быть другой владелец.
+        await self._call("eval", RELEASE_IF_CURRENT, 1, self.key(f"fill:{key}"), token)
 
     async def set(self, key: str, value: Any, *, token: str | None = None) -> bool:
         if token is None:

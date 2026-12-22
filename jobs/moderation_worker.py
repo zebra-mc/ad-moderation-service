@@ -85,7 +85,7 @@ def parse_event(original) -> ModerationEvent:
 
 def task_is_pending(task, event: ModerationEvent) -> bool:
     if task is None:
-        raise PermanentModerationError("Task not found")
+        raise PermanentModerationError("Task not found for this event")
     if task["item_id"] != event.item_id:
         raise PermanentModerationError("Item id does not match task")
     return task["status"] == "pending"
@@ -102,7 +102,8 @@ async def handle_event(database: Database, service: ModerationService, event: Mo
             if await tasks.is_processed(event.event_id):
                 logger.info("Skipping duplicate event %s", event.event_id)
                 return False
-            if not task_is_pending(await tasks.get_state(event.task_id), event):
+            task = await tasks.get_state(event.task_id, event.event_id)
+            if not task_is_pending(task, event):
                 logger.info("Task %s is already finished", event.task_id)
                 return False
 
@@ -115,7 +116,8 @@ async def handle_event(database: Database, service: ModerationService, event: Mo
                 if not await tasks.register_event(event.event_id):
                     logger.info("Skipping duplicate event %s", event.event_id)
                     return False
-                if not task_is_pending(await tasks.get_state(event.task_id, for_update=True), event):
+                task = await tasks.get_state(event.task_id, event.event_id, for_update=True)
+                if not task_is_pending(task, event):
                     logger.info("Task %s is already finished", event.task_id)
                     return False
                 await tasks.complete(event.task_id, result)
@@ -166,23 +168,32 @@ async def send_to_dlq(producer, msg, original, error, attempts: int) -> None:
     logger.info("Message %s:%s sent to DLQ", msg.partition, msg.offset)
 
 
-def get_message_ids(original) -> tuple[UUID | None, int | None]:
-    # Даже у невалидного события иногда можно определить задачу.
-    if not isinstance(original, dict):
-        return None, None
+def message_event_id(original) -> UUID | None:
+    if not isinstance(original, dict) or not isinstance(original.get("event_id"), str):
+        return None
     try:
-        event_id = UUID(original.get("event_id"))
-    except (ValueError, TypeError, AttributeError):
-        event_id = None
-    task_id = original.get("task_id")
-    if type(task_id) is not int or not 0 < task_id <= 2**63 - 1:
-        task_id = None
-    return event_id, task_id
+        return UUID(original["event_id"])
+    except ValueError:
+        return None
+
+
+def failed_task_id(original, event_id: UUID, payload) -> int | None:
+    # Пропущенные поля можно восстановить из outbox. Противоречивые ID не принимаем.
+    try:
+        event = ModerationEvent.model_validate(payload)
+    except ValidationError:
+        return None
+    if event.event_id != event_id:
+        return None
+    for field in ("task_id", "item_id"):
+        if field in original and (type(original[field]) is not int or original[field] != getattr(event, field)):
+            return None
+    return event.task_id
 
 
 async def finish_failed(database: Database, producer, msg, original, error, *, cache=None) -> bool:
-    event_id, task_id = get_message_ids(original)
-    if event_id is None and task_id is None:
+    event_id = message_event_id(original)
+    if event_id is None:
         await send_to_dlq(producer, msg, original, error, error.attempts)
         return True
 
@@ -190,17 +201,15 @@ async def finish_failed(database: Database, producer, msg, original, error, *, c
     async with database.get_connection() as conn:
         async with conn.transaction():
             tasks = ModerationTaskRepository(conn, cache)
-            if event_id is not None:
+            payload = await OutboxRepository(conn).get_payload(event_id)
+            task_id = failed_task_id(original, event_id, payload)
+            if task_id is not None:
                 if not await tasks.register_event(event_id):
                     logger.info("Skipping duplicate event %s", event_id)
                     return False
-                # Если payload повредился, пробуем найти исходный task_id в outbox.
-                payload = await OutboxRepository(conn).get_payload(event_id)
-                if payload is not None:
-                    _, original_task_id = get_message_ids(payload)
-                    task_id = original_task_id or task_id
-            if task_id is not None:
                 created_at = await tasks.fail(task_id, error_text(error))
+            elif payload is None and await tasks.is_processed(event_id):
+                return False
             # Если отправка в DLQ не удалась, изменения в БД тоже откатятся.
             await send_to_dlq(producer, msg, original, error, error.attempts)
     if created_at is not None:

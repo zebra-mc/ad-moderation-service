@@ -23,8 +23,12 @@ async def cleanup(database: Database) -> tuple[int, int] | None:
             async with conn.transaction():
                 outbox = await conn.execute(
                     """
-                    DELETE FROM outbox
+                    DELETE FROM outbox AS o
                     WHERE published_at < now() - interval '24 hours'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM moderation_results AS m
+                          WHERE m.status = 'pending' AND m.id::text = o.payload->>'task_id'
+                      )
                     """,
                 )
                 events = await conn.execute(

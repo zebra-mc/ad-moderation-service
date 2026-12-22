@@ -64,7 +64,10 @@ async def test_retry(monkeypatch, event, errors, attempts, succeeds):
     assert sleep.await_count == attempts - 1
 
 
-@pytest.mark.parametrize("raw", [b"not json", b"{", b"\xff", None, b"[]", b"{}"])
+@pytest.mark.parametrize("raw", [
+    b"not json", b"{", b"\xff", None, b"[]", b"{}",
+    b'{"task_id":17}', b'{"task_id":17,"event_id":"bad"}',
+])
 @pytest.mark.asyncio
 async def test_invalid_message_goes_to_dlq(monkeypatch, raw):
     handle = AsyncMock()
@@ -110,6 +113,57 @@ def fake_database():
     conn.transaction = Mock(side_effect=transaction)
     database = SimpleNamespace(get_connection=get_connection, close=AsyncMock())
     return database, conn
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["unknown", "wrong_task", "wrong_item"])
+async def test_unrelated_event_only_goes_to_dlq(fake_database, event, case):
+    database, conn = fake_database
+    body = event.model_dump(mode="json")
+    del body["created_at"]
+    if case == "wrong_task":
+        body["task_id"] += 1
+    if case == "wrong_item":
+        body["item_id"] += 1
+    conn.fetchval.return_value = None if case == "unknown" else event.model_dump_json()
+    producer, consumer = AsyncMock(), AsyncMock()
+    msg = SimpleNamespace(value=json.dumps(body).encode(), key=b"2", topic=MODERATION_TOPIC, partition=0, offset=3)
+
+    await worker.consume_message(database, None, producer, consumer, msg)
+
+    assert "FROM outbox" in conn.fetchval.await_args_list[0].args[0]
+    assert all("SELECT" in call.args[0] for call in conn.fetchval.await_args_list)
+    conn.execute.assert_not_awaited()
+    producer.send_and_wait.assert_awaited_once()
+    assert producer.send_and_wait.await_args.args == (MODERATION_DLQ_TOPIC,)
+    consumer.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_missing_event_id_does_not_commit_when_dlq_is_down():
+    producer, consumer = AsyncMock(), AsyncMock()
+    producer.send_and_wait.side_effect = RuntimeError("DLQ unavailable")
+    msg = SimpleNamespace(value=b'{"task_id":17}', key=b"2", topic=MODERATION_TOPIC, partition=0, offset=3)
+    with pytest.raises(RuntimeError, match="DLQ unavailable"):
+        await worker.consume_message(None, None, producer, consumer, msg)
+    consumer.commit.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_task_recovered_from_outbox(fake_database, event):
+    database, conn = fake_database
+    conn.fetchval.side_effect = [event.model_dump_json(), event.event_id, event.created_at]
+    producer = AsyncMock()
+    body = event.model_dump(mode="json", exclude={"task_id"})
+    msg = SimpleNamespace(value=json.dumps(body).encode(), key=b"2", topic=MODERATION_TOPIC, partition=0, offset=3)
+
+    await worker.process_message(database, None, producer, msg)
+
+    lookup, register, update = conn.fetchval.await_args_list
+    assert "FROM outbox" in lookup.args[0] and lookup.args[1] == event.event_id
+    assert "INSERT INTO processed_events" in register.args[0]
+    assert "UPDATE moderation_results" in update.args[0] and update.args[1] == event.task_id
+    producer.send_and_wait.assert_awaited_once()
 
 
 @pytest.mark.asyncio

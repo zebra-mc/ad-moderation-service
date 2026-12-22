@@ -1,3 +1,5 @@
+from contextlib import suppress
+
 from pydantic import ValidationError
 
 from observability.metrics import CACHE_REQUESTS
@@ -26,14 +28,25 @@ class PredictionRepository:
         except CacheUnavailableError:
             return None
 
-    async def _save_cached(self, key: str, value, token: str | None) -> bool | None:
+    async def _load_and_cache(self, key: str, load, *, use_cache: bool):
+        token = await self._begin_fill(key) if use_cache else None
         if token is None:
-            return
+            return await load(), None
         try:
-            return await self.cache.set(key, value, token=token)
-        except CacheUnavailableError:
-            # Ошибка уже учтена в PredictionCache, результат можно вернуть клиенту.
-            return
+            value = await load()
+            if value is None:
+                return None, None
+            try:
+                saved = await self.cache.set(key, value, token=token)
+            except CacheUnavailableError:
+                # Redis недоступен. Не повторяем запрос, у токена есть TTL.
+                saved = None
+            token = None
+            return value, saved
+        finally:
+            if token is not None:
+                with suppress(CacheUnavailableError):
+                    await self.cache.release_fill(key, token)
 
     async def get_item(self, item_id: int, predict) -> bool | None:
         key = f"item:{item_id}"
@@ -44,16 +57,14 @@ class PredictionRepository:
         if cached is not CACHE_ERROR:
             CACHE_REQUESTS.labels("miss").inc()
 
-        # Инвалидация удаляет токен вместе с результатом. Если во время
-        # расчета данные поменялись, перечитаем их один раз.
-        for attempt in range(2):
-            token = await self._begin_fill(key) if cached is not CACHE_ERROR else None
+        async def load():
             async with self.connection_factory() as conn:
                 ad = await ItemRepository(conn).get_for_prediction(item_id, for_share=True)
-            if ad is None:
-                return None
-            result = await predict(ad)
-            saved = await self._save_cached(key, result, token)
+            return await predict(ad) if ad is not None else None
+
+        # Если во время расчета данные поменялись, перечитаем их один раз.
+        for attempt in range(2):
+            result, saved = await self._load_and_cache(key, load, use_cache=cached is not CACHE_ERROR)
             if saved is not False or attempt == 1:
                 return result
 
@@ -71,12 +82,11 @@ class PredictionRepository:
         if cached is not CACHE_ERROR:
             CACHE_REQUESTS.labels("miss").inc()
 
-        token = await self._begin_fill(key) if cached is not CACHE_ERROR else None
-        async with self.connection_factory() as conn:
-            async with conn.transaction():
-                task = await ModerationTaskRepository(conn).get(task_id, for_share=True)
-        if task is None:
-            return None
-        result = dict(task)
-        await self._save_cached(key, result, token)
+        async def load():
+            async with self.connection_factory() as conn:
+                async with conn.transaction():
+                    task = await ModerationTaskRepository(conn).get(task_id, for_share=True)
+            return dict(task) if task is not None else None
+
+        result, _ = await self._load_and_cache(key, load, use_cache=cached is not CACHE_ERROR)
         return result
