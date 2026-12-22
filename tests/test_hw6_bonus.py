@@ -337,13 +337,14 @@ def test_trace_log_lookup_uses_exact_id(tmp_path, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_trace_propagates_to_dlq(monkeypatch):
+async def test_trace_propagates_to_dlq(monkeypatch, fake_database):
+    database, _ = fake_database
     partition = namedtuple("TopicPartition", "topic partition")
     monkeypatch.setitem(sys.modules, "aiokafka", SimpleNamespace(TopicPartition=partition))
     msg = SimpleNamespace(topic=MODERATION_TOPIC, partition=1, offset=4, key=b"42",
                           value=b"not json", headers=[("trace_id", b"failed-trace")])
     producer, consumer = AsyncMock(), AsyncMock()
-    await worker.consume_message(None, None, producer, consumer, msg)
+    await worker.consume_message(database, None, producer, consumer, msg)
     assert producer.send_and_wait.await_args.kwargs["headers"] == [("trace_id", b"failed-trace")]
     consumer.commit.assert_awaited_once_with({partition(MODERATION_TOPIC, 1): 5})
     assert trace_id.get() is None

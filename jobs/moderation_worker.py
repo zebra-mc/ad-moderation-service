@@ -6,7 +6,7 @@ import os
 import random
 import signal
 from datetime import datetime, timezone
-from uuid import UUID
+from uuid import NAMESPACE_URL, UUID, uuid5
 
 from pydantic import ValidationError
 from prometheus_client import start_http_server
@@ -191,25 +191,31 @@ def failed_task_id(original, event_id: UUID, payload) -> int | None:
     return event.task_id
 
 
+def dlq_message_id(msg) -> UUID:
+    # У одной записи Kafka координаты сохраняются при повторной доставке.
+    return uuid5(NAMESPACE_URL, f"moderation:dlq:{msg.topic}:{msg.partition}:{msg.offset}")
+
+
 async def finish_failed(database: Database, producer, msg, original, error, *, cache=None) -> bool:
     event_id = message_event_id(original)
-    if event_id is None:
-        await send_to_dlq(producer, msg, original, error, error.attempts)
-        return True
-
+    task_id = None
     created_at = None
     async with database.get_connection() as conn:
         async with conn.transaction():
             tasks = ModerationTaskRepository(conn, cache)
-            payload = await OutboxRepository(conn).get_payload(event_id)
-            task_id = failed_task_id(original, event_id, payload)
-            if task_id is not None:
-                if not await tasks.register_event(event_id):
-                    logger.info("Skipping duplicate event %s", event_id)
+            if event_id is not None:
+                payload = await OutboxRepository(conn).get_payload(event_id)
+                if payload is None and await tasks.is_processed(event_id):
                     return False
-                created_at = await tasks.fail(task_id, error_text(error))
-            elif payload is None and await tasks.is_processed(event_id):
+                task_id = failed_task_id(original, event_id, payload)
+
+            # Не помечаем настоящее событие обработанным, если ID противоречат outbox.
+            marker = event_id if task_id is not None else dlq_message_id(msg)
+            if not await tasks.register_event(marker):
+                logger.info("Skipping duplicate message %s:%s:%s", msg.topic, msg.partition, msg.offset)
                 return False
+            if task_id is not None:
+                created_at = await tasks.fail(task_id, error_text(error))
             # Если отправка в DLQ не удалась, изменения в БД тоже откатятся.
             await send_to_dlq(producer, msg, original, error, error.attempts)
     if created_at is not None:

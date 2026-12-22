@@ -1,4 +1,6 @@
 import os
+from contextlib import asynccontextmanager
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 from uuid import uuid4
 
@@ -65,6 +67,23 @@ def no_model_delay(monkeypatch):
     monkeypatch.setattr(moderation, "MODEL_MAX_CONCURRENCY", 0)
     monkeypatch.setattr(moderation, "MODEL_QUEUE_TIMEOUT_S", 0.05)
     return delay
+
+
+@pytest.fixture
+def fake_database():
+    conn = AsyncMock()
+
+    @asynccontextmanager
+    async def get_connection():
+        yield conn
+
+    @asynccontextmanager
+    async def transaction():
+        yield
+
+    conn.transaction = Mock(side_effect=transaction)
+    database = SimpleNamespace(get_connection=get_connection, close=AsyncMock())
+    return database, conn
 
 
 @pytest.fixture

@@ -125,14 +125,33 @@ def replace_section(path, name, text):
     path.write_text(f"{before}{start}\n{text.strip()}\n{end}{after}", encoding="utf-8")
 
 
-def comparable(row):
-    return (not row["dropped"] and not row["unexpected_4xx"] and not row.get("transport_errors")
-            and row["prom_fast_ratio"] is not None and row["prom_availability"] is not None)
+def missed_targets(row):
+    sources = [("Prometheus", "prom_")]
+    if not row.get("transport_errors"):
+        sources.append(("k6", ""))
+    failed = []
+    for source, prefix in sources:
+        if row[prefix + "availability"] < .995:
+            failed.append(f"доступность по {source}")
+        if row[prefix + "fast_ratio"] < .99:
+            failed.append(f"доля быстрых ответов по {source}")
+    return failed
+
+
+def comparable(row, *, for_limit=False):
+    if (row["dropped"] or row["unexpected_4xx"]
+            or row["prom_fast_ratio"] is None or row["prom_availability"] is None):
+        return False
+    if row.get("transport_errors"):
+        if row.get("requests") == row["transport_errors"]:
+            return False
+        # При потерях на стороне клиента проверяем нарушение по метрикам сервера.
+        return for_limit and bool(missed_targets(row))
+    return True
 
 
 def meets_targets(row):
-    return (min(row["availability"], row["prom_availability"]) >= .995
-            and min(row["fast_ratio"], row["prom_fast_ratio"]) >= .99)
+    return comparable(row) and not missed_targets(row)
 
 
 def measurements(rows):
@@ -155,13 +174,14 @@ def measurements(rows):
         values = [r["name"], r["start"], r["end"], fmt(r["pool_peak"]), fmt(1000 * r["acquire_p95"] if r["acquire_p95"] is not None else None), fmt(r["cpu_peak"]), fmt(r["model_peak"])]
         lines.append("| " + " | ".join(values) + " |")
     lines += ["", "Prometheus опрашивал API раз в 5 секунд. Краткие пики могли попасть между опросами."]
-    excluded = [r["name"] for r in rows if not comparable(r)]
+    if any(r.get("transport_errors") for r in rows):
+        lines += ["", "При транспортных ошибках учитываем только нарушения, которые подтверждает Prometheus. "
+                  "Такие прогоны не подтверждают выполнение целей и не участвуют в сравнении кэша."]
+    excluded = [r["name"] for r in rows if not comparable(r, for_limit=True)]
     if excluded:
-        lines += ["", "В таблице сохранены все результаты. Из оценки предела и сравнения кэша "
-                  "исключены прогоны с транспортными ошибками, 4xx, пропусками k6 или без SLI (" +
-                  ", ".join(excluded) + ")."]
+        lines += ["", "Из оценки предела исключены прогоны " + ", ".join(excluded) + "."]
     valid = [r for r in rows if comparable(r)]
-    cold_runs = [r for r in valid if r["cache_state"] == "cold"]
+    cold_runs = [r for r in rows if r["cache_state"] == "cold" and comparable(r, for_limit=True)]
     good = [r for r in cold_runs if meets_targets(r)]
     bad = [r for r in cold_runs if not meets_targets(r)]
     lines.append("")
@@ -178,15 +198,14 @@ def measurements(rows):
         lines.append("В этой серии нет сопоставимого холодного прогона с выполнением обеих целей.")
     if bad:
         first = bad[0]
-        failed = []
-        for source, prefix in (("k6", ""), ("Prometheus", "prom_")):
-            if first[prefix + "availability"] < .995:
-                failed.append(f"доступность по {source}")
-            if first[prefix + "fast_ratio"] < .99:
-                failed.append(f"доля быстрых ответов по {source}")
         lines.append(f"Порог нарушен в прогоне {first['name']}, RATE {first['rate']}, "
-                     f"фактический RPS {fmt(first['actual_rps'])}. Ниже цели " + ", ".join(failed) + ".")
-    for cold in cold_runs:
+                     f"фактический RPS {fmt(first['actual_rps'])}. Ниже цели " +
+                     ", ".join(missed_targets(first)) + ".")
+        if first.get("transport_errors"):
+            lines.append(f"Запросов без HTTP-ответа – {first['transport_errors']}. "
+                         f"По данным Prometheus доступность составила {fmt(first['prom_availability'], True)}, "
+                         f"доля ответов за 500 мс или быстрее – {fmt(first['prom_fast_ratio'], True)}.")
+    for cold in (r for r in valid if r["cache_state"] == "cold"):
         warm = next((r for r in valid if r["rate"] == cold["rate"]
                      and r["cache_state"] != "cold" and r["start"] >= cold["end"]), None)
         if warm:

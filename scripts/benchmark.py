@@ -32,7 +32,7 @@ async def dashboard(row, destination):
 
 
 def conclusions(rows):
-    cold = [r for r in rows if r["cache_state"] == "cold" and load_test.comparable(r)]
+    cold = [r for r in rows if r["cache_state"] == "cold" and load_test.comparable(r, for_limit=True)]
     if len(cold) < 2:
         return []
     low, high = cold[-2:]
@@ -85,7 +85,7 @@ async def main():
                 warm = await measure(rate, False)
                 rows.append(warm)
                 repeat_pair = not (load_test.comparable(row) and load_test.comparable(warm))
-            if rate >= 300 and load_test.comparable(row) and not load_test.meets_targets(row):
+            if rate >= 300 and load_test.comparable(row, for_limit=True) and not load_test.meets_targets(row):
                 break
 
         directory = ROOT / "docs/benchmark"

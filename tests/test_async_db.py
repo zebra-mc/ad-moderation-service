@@ -344,9 +344,40 @@ async def test_worker_invalid_event(db_connection, async_client, task, worker_de
     await assert_failed(deps, async_client, db_connection, task, "PermanentModerationError", result["error_message"], 1)
 
 
+@pytest_asyncio.fixture
+async def dlq_marker(task, db_connection):
+    task.msg.offset = task.id
+    marker = worker.dlq_message_id(task.msg)
+    try:
+        yield marker
+    finally:
+        await db_connection.execute("DELETE FROM processed_events WHERE event_id = $1", marker)
+
+
+async def test_invalid_message_rollback_and_redelivery(db_connection, task, worker_dependencies, dlq_marker):
+    deps = worker_dependencies
+    task.msg.value = b"not json"
+    saved = "SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)"
+    deps.producer.send_and_wait.side_effect = RuntimeError("DLQ unavailable")
+    with pytest.raises(RuntimeError, match="DLQ unavailable"):
+        await consume(deps, task)
+    deps.consumer.commit.assert_not_awaited()
+    assert not await db_connection.fetchval(saved, dlq_marker)
+
+    deps.producer.send_and_wait.reset_mock(side_effect=True)
+    deps.consumer.commit.side_effect = RuntimeError("commit failed")
+    with pytest.raises(RuntimeError, match="commit failed"):
+        await consume(deps, task)
+    assert await db_connection.fetchval(saved, dlq_marker)
+    deps.consumer = AsyncMock()
+    await consume(deps, task)
+    deps.producer.send_and_wait.assert_awaited_once()
+    assert_commit(deps, task)
+
+
 @pytest.mark.parametrize("case", ["missing_id", "unknown_id", "other_task", "other_item"])
 async def test_unrelated_message_leaves_task_pending(
-    db_connection, async_client, task, worker_dependencies, monkeypatch, case,
+    db_connection, async_client, task, worker_dependencies, monkeypatch, case, dlq_marker,
 ):
     deps = worker_dependencies
     predict = AsyncMock(return_value=False)
@@ -366,7 +397,11 @@ async def test_unrelated_message_leaves_task_pending(
     original = task.msg.value
     task.msg.value = json.dumps(body).encode()
     await consume(deps, task)
-    assert_commit(deps, task)
+    assert await db_connection.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)", dlq_marker,
+    )
+    await consume(deps, task)
+    assert_commit(deps, task, count=2)
     predict.assert_not_awaited()
     deps.producer.send_and_wait.assert_awaited_once()
     assert deps.producer.send_and_wait.await_args.args == (MODERATION_DLQ_TOPIC,)
@@ -380,7 +415,7 @@ async def test_unrelated_message_leaves_task_pending(
     task.msg.value = original
     task.msg.offset += 1
     await consume(deps, task)
-    assert_commit(deps, task, count=2)
+    assert_commit(deps, task, count=3)
     predict.assert_awaited_once_with(task.item_id)
     assert (await get_result(async_client, task.id))["status"] == "completed"
     await assert_processed(db_connection, task)
