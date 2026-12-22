@@ -1,10 +1,24 @@
 import pytest
 
+from clients.postgres import DatabaseUnavailableError
 from domain import PredictionData
 from repositories.items import ItemRepository
 from repositories.users import UserRepository
 
 pytestmark = [pytest.mark.integration, pytest.mark.asyncio]
+
+
+async def test_statement_timeout_and_recovery(integration_app):
+    database = integration_app.state.database
+    with pytest.raises(DatabaseUnavailableError) as exc:
+        async with database.get_connection() as conn:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL statement_timeout = '50ms'")
+                await conn.execute("SELECT pg_sleep(1)")
+
+    assert exc.value.__cause__.sqlstate == "57014"
+    async with database.get_connection() as conn:
+        assert await conn.fetchval("SELECT 1") == 1
 
 
 async def test_create_user(db_connection, create_user):

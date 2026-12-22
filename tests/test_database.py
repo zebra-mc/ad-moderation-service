@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, Mock
 
+import asyncpg
 import pytest
 from fastapi.testclient import TestClient
 
@@ -60,6 +61,34 @@ async def test_pool_created_once_for_concurrent_requests(fake_pool):
     fake_pool.pool.close.assert_awaited_once()
     await db.close()
     fake_pool.pool.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("error, status", [
+    (TimeoutError, 503),
+    (ConnectionResetError, 503),
+    (asyncpg.ConnectionDoesNotExistError, 503),
+    (asyncpg.QueryCanceledError, 503),
+    (asyncpg.AdminShutdownError, 503),
+    (asyncpg.PostgresSyntaxError, 500),
+    (asyncpg.CheckViolationError, 500),
+])
+def test_query_failure_response(fake_pool, mock_cache, valid_ad, error, status):
+    fake_pool.conn.fetchrow.side_effect = [error("private details"), valid_ad]
+    app = create_app(TEST_DSN, cache=mock_cache)
+    path = f"/simple_predict?item_id={valid_ad['item_id']}"
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.get(path, headers={"X-Request-ID": "db-test"})
+        assert response.status_code == status
+        detail = "Database unavailable" if status == 503 else "Internal Server Error"
+        assert response.json() == {"detail": detail}
+        assert response.headers["X-Request-ID"] == "db-test"
+        fake_pool.release.assert_called_once()
+        mock_cache.release_fill.assert_awaited_once()
+        mock_cache.set.assert_not_awaited()
+
+        assert client.get(path).status_code == 200
+        assert fake_pool.release.call_count == 2
+        fake_pool.create.assert_awaited_once()
 
 
 @pytest.mark.asyncio

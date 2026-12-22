@@ -54,24 +54,32 @@ class Database:
         pool = self._pool
         return pool.get_size() - pool.get_idle_size() if pool is not None else 0
 
+    async def _acquire(self, stack: AsyncExitStack) -> Connection:
+        started = perf_counter()
+        try:
+            async with asyncio.timeout(DB_CONNECT_TIMEOUT_S):
+                pool = await self._get_pool()
+                return await stack.enter_async_context(pool.acquire(timeout=DB_ACQUIRE_TIMEOUT_S))
+        except OSError as error:
+            raise DatabaseUnavailableError(str(error) or "Database connection timeout") from error
+        finally:
+            DB_ACQUIRE_DURATION.observe(perf_counter() - started)
+
     @asynccontextmanager
     async def get_connection(self) -> AsyncIterator[Connection]:
-        async with AsyncExitStack() as stack:
-            started = perf_counter()
-            try:
-                async with asyncio.timeout(DB_CONNECT_TIMEOUT_S):
-                    pool = await self._get_pool()
-                    conn = await stack.enter_async_context(pool.acquire(timeout=DB_ACQUIRE_TIMEOUT_S))
-            except (TimeoutError, OSError) as error:
-                raise DatabaseUnavailableError(str(error) or "Database connection timeout") from error
-            except Exception as error:
-                sqlstate = getattr(error, "sqlstate", "") or ""
-                if sqlstate.startswith(("08", "53")) or sqlstate in {"57P01", "57P02", "57P03"}:
-                    raise DatabaseUnavailableError(str(error)) from error
-                raise
-            finally:
-                DB_ACQUIRE_DURATION.observe(perf_counter() - started)
-            yield conn
+        try:
+            async with AsyncExitStack() as stack:
+                conn = await self._acquire(stack)
+                yield conn
+        except Exception as error:
+            sqlstate = getattr(error, "sqlstate", "") or ""
+            if (
+                isinstance(error, (TimeoutError, ConnectionError))
+                or sqlstate.startswith(("08", "53"))
+                or sqlstate in {"57014", "57P01", "57P02", "57P03"}
+            ):
+                raise DatabaseUnavailableError(str(error) or "Database unavailable") from error
+            raise
 
     async def close(self) -> None:
         # Вызывается при завершении lifespan, когда запросы уже обработаны.
