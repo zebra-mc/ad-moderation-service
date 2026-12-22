@@ -45,18 +45,20 @@ class ModerationTaskRepository:
             task_id, event_id,
         )
 
-    async def is_processed(self, event_id: UUID) -> bool:
-        return await self.conn.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM processed_events WHERE event_id = $1)", event_id,
+    async def get_processed(self, event_id: UUID):
+        return await self.conn.fetchrow(
+            "SELECT task_id, item_id FROM processed_events WHERE event_id = $1", event_id,
         )
 
-    async def register_event(self, event_id: UUID) -> bool:
+    async def register_event(
+        self, event_id: UUID, task_id: int | None = None, item_id: int | None = None,
+    ) -> bool:
         inserted = await self.conn.fetchval(
             """
-            INSERT INTO processed_events (event_id) VALUES ($1)
+            INSERT INTO processed_events (event_id, task_id, item_id) VALUES ($1, $2, $3)
             ON CONFLICT DO NOTHING RETURNING event_id
             """,
-            event_id,
+            event_id, task_id, item_id,
         )
         return inserted is not None
 

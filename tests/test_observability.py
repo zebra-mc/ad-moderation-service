@@ -317,8 +317,9 @@ async def test_no_connection_during_model(fake_connection, mock_cache, valid_ad,
 
 @pytest.mark.asyncio
 async def test_no_connection_during_worker_model(fake_connection, mock_cache, valid_ad):
-    fake_connection.conn.fetchval.side_effect = [False, uuid4()]
-    fake_connection.conn.fetchrow.return_value = {"item_id": valid_ad["item_id"], "status": "pending"}
+    fake_connection.conn.fetchval.return_value = uuid4()
+    task = {"item_id": valid_ad["item_id"], "status": "pending"}
+    fake_connection.conn.fetchrow.side_effect = [None, task, task]
     event = worker.parse_event(dict(event_id=str(uuid4()), task_id=1, item_id=valid_ad["item_id"], created_at=datetime.now(timezone.utc).isoformat()))
 
     async def predict(item_id):
@@ -378,9 +379,8 @@ async def test_relay_gauges(fake_connection):
 
 @pytest.mark.asyncio
 async def test_worker_model_timeout_is_temporary(fake_connection, mock_cache, valid_ad, monkeypatch):
-    fake_connection.conn.fetchval.return_value = False
     fake_connection.conn.fetchrow.side_effect = [
-        {"item_id": valid_ad["item_id"], "status": "pending"}, valid_ad,
+        None, {"item_id": valid_ad["item_id"], "status": "pending"}, valid_ad,
     ]
     monkeypatch.setattr(moderation, "MODEL_DELAY_MIN_S", 0.05)
     monkeypatch.setattr(moderation, "MODEL_DELAY_MAX_S", 0.05)

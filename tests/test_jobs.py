@@ -113,7 +113,8 @@ async def test_unrelated_event_only_goes_to_dlq(fake_database, event, case):
     producer, consumer = AsyncMock(), AsyncMock()
     msg = SimpleNamespace(value=json.dumps(body).encode(), key=b"2", topic=MODERATION_TOPIC, partition=0, offset=3)
     marker = worker.dlq_message_id(msg)
-    conn.fetchval.side_effect = [None, False, marker] if case == "unknown" else [event.model_dump_json(), marker]
+    conn.fetchrow.return_value = None
+    conn.fetchval.side_effect = [None if case == "unknown" else event.model_dump_json(), marker]
 
     await worker.consume_message(database, None, producer, consumer, msg)
 
@@ -133,8 +134,9 @@ async def test_dlq_redelivery_after_commit_failure(fake_database, raw):
     database, conn = fake_database
     processed = set()
 
-    async def register(sql, key):
+    async def register(sql, key, task_id, item_id):
         assert "INSERT INTO processed_events" in sql
+        assert task_id is None and item_id is None
         if key in processed:
             return None
         processed.add(key)
@@ -184,6 +186,7 @@ async def test_failed_task_recovered_from_outbox(fake_database, event):
     lookup, register, update = conn.fetchval.await_args_list
     assert "FROM outbox" in lookup.args[0] and lookup.args[1] == event.event_id
     assert "INSERT INTO processed_events" in register.args[0]
+    assert register.args[1:] == (event.event_id, event.task_id, event.item_id)
     assert "UPDATE moderation_results" in update.args[0] and update.args[1] == event.task_id
     producer.send_and_wait.assert_awaited_once()
 
@@ -261,15 +264,56 @@ def test_monitor_does_not_overlap(monkeypatch, monitor_paths):
 
 
 @pytest.mark.asyncio
-async def test_worker_skips_registered_event(fake_database, event):
+@pytest.mark.parametrize("legacy", [False, True])
+async def test_worker_skips_registered_event(fake_database, event, legacy):
     database, conn = fake_database
-    conn.fetchval.return_value = True
+    conn.fetchrow.return_value = {
+        "task_id": None if legacy else event.task_id,
+        "item_id": None if legacy else event.item_id,
+    }
     service = AsyncMock()
 
     assert await worker.handle_event(database, service, event) is False
 
-    assert "SELECT EXISTS" in conn.fetchval.await_args.args[0]
-    conn.fetchrow.assert_not_awaited()
+    conn.fetchrow.assert_awaited_once()
+    assert "FROM processed_events" in conn.fetchrow.await_args.args[0]
+    conn.fetchval.assert_not_awaited()
+    service.predict_item.assert_not_awaited()
+    conn.execute.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["task_id", "item_id"])
+@pytest.mark.parametrize("cleaned", [False, True])
+async def test_conflicting_redelivery(fake_database, event, field, cleaned):
+    database, conn = fake_database
+    conn.fetchrow.return_value = {"task_id": event.task_id, "item_id": event.item_id}
+    body = event.model_dump(mode="json")
+    body[field] += 1
+    msg = SimpleNamespace(value=json.dumps(body).encode(), key=b"2", topic=MODERATION_TOPIC, partition=1, offset=8)
+    marker = worker.dlq_message_id(msg)
+    service, producer, consumer = AsyncMock(), AsyncMock(), AsyncMock()
+    markers = set()
+
+    async def fetchval(sql, key, *args):
+        if "FROM outbox" in sql:
+            return None if cleaned else event.model_dump_json()
+        assert "INSERT INTO processed_events" in sql and key == marker
+        assert args == (None, None)
+        if key in markers:
+            return None
+        markers.add(key)
+        return key
+
+    conn.fetchval.side_effect = fetchval
+    for _ in range(2):
+        await worker.consume_message(database, service, producer, consumer, msg)
+
+    producer.send_and_wait.assert_awaited_once()
+    assert producer.send_and_wait.await_args.args == (MODERATION_DLQ_TOPIC,)
+    assert json.loads(producer.send_and_wait.await_args.kwargs["value"])["original"] == body
+    assert markers == {marker}
+    assert consumer.commit.await_count == 2
     service.predict_item.assert_not_awaited()
     conn.execute.assert_not_awaited()
 
@@ -277,8 +321,9 @@ async def test_worker_skips_registered_event(fake_database, event):
 @pytest.mark.asyncio
 async def test_worker_saves_prediction(fake_database, event):
     database, conn = fake_database
-    conn.fetchval.side_effect = [False, event.event_id]
-    conn.fetchrow.return_value = {"item_id": event.item_id, "status": "pending"}
+    conn.fetchval.return_value = event.event_id
+    task = {"item_id": event.item_id, "status": "pending"}
+    conn.fetchrow.side_effect = [None, task, task]
     service = AsyncMock()
     service.predict_item.return_value = False
 
@@ -286,6 +331,7 @@ async def test_worker_saves_prediction(fake_database, event):
 
     service.predict_item.assert_awaited_once_with(event.item_id)
     assert "ON CONFLICT DO NOTHING RETURNING event_id" in conn.fetchval.await_args.args[0]
+    assert conn.fetchval.await_args.args[1:] == (event.event_id, event.task_id, event.item_id)
     assert "status = 'completed'" in conn.execute.await_args.args[0]
     assert conn.execute.await_args.args[1:] == (event.task_id, False)
     service.cache.delete.assert_awaited_once_with(f"task:{event.task_id}")

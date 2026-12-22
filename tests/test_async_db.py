@@ -421,6 +421,55 @@ async def test_unrelated_message_leaves_task_pending(
     await assert_processed(db_connection, task)
 
 
+@pytest.mark.parametrize("field", ["task_id", "item_id"])
+@pytest.mark.parametrize("status", ["completed", "failed"])
+@pytest.mark.parametrize("cleaned", [False, True])
+async def test_conflict_after_processing(
+    db_connection, async_client, task, worker_dependencies, monkeypatch, field, status, cleaned,
+):
+    deps = worker_dependencies
+    predict = AsyncMock(return_value=True)
+    if status == "failed":
+        predict.side_effect = worker.PermanentModerationError("model error")
+    monkeypatch.setattr(deps.service, "predict_item", predict)
+    await consume(deps, task)
+    saved = await get_result(async_client, task.id)
+    assert saved["status"] == status
+    deps.producer.send_and_wait.reset_mock()
+    event_id = task.row["event_id"]
+    other = await async_client.post("/async_predict", json={"item_id": task.item_id})
+    assert other.status_code == 202
+    other_id = other.json()["task_id"]
+    body = task.payload | {field: other_id if field == "task_id" else task.item_id + 1}
+    marker = None
+    try:
+        if cleaned:
+            await db_connection.execute("DELETE FROM outbox WHERE event_id = $1", event_id)
+        await consume(deps, task)
+        deps.producer.send_and_wait.assert_not_awaited()
+        task.msg.offset = task.id + 10
+        marker = worker.dlq_message_id(task.msg)
+        task.msg.value = json.dumps(body).encode()
+        await consume(deps, task)
+        await consume(deps, task)
+        deps.producer.send_and_wait.assert_awaited_once()
+        assert deps.producer.send_and_wait.await_args.args == (MODERATION_DLQ_TOPIC,)
+        assert json.loads(deps.producer.send_and_wait.await_args.kwargs["value"])["original"] == body
+        assert_commit(deps, task, count=4)
+        predict.assert_awaited_once_with(task.item_id)
+        row = await db_connection.fetchrow(
+            "SELECT task_id, item_id FROM processed_events WHERE event_id = $1", event_id,
+        )
+        assert tuple(row) == (task.id, task.item_id)
+        assert await db_connection.fetchval(
+            "SELECT count(*) FROM processed_events WHERE event_id = $1", marker,
+        ) == 1
+        assert await get_result(async_client, task.id) == saved
+        assert (await get_result(async_client, other_id))["status"] == "pending"
+    finally:
+        await db_connection.execute("DELETE FROM processed_events WHERE event_id IN ($1, $2)", event_id, marker)
+
+
 async def test_monitor_metrics(isolated_database, db_connection):
     empty = await monitor.collect_metrics(isolated_database)
     assert empty == {
